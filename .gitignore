@@ -1,0 +1,16 @@
+# Rust build output
+/target
+**/*.rs.bk
+
+# Keep Cargo.lock committed (this repo builds binaries)
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+*.swp
+
+# Local secrets / test artifacts (never commit real databases or secrets)
+*.kdbx
+*.keyx
+*.key
+!tests/fixtures/*.kdbx
