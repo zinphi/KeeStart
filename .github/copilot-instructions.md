@@ -1,64 +1,103 @@
 # KeeStart — Copilot / AI working instructions
 
-KeeStart sets up passwordless-at-login opening of KeePassXC databases via KeePassXC's
-native **AutoOpen** feature, with the AutoOpen database's master password protected by the
-platform's hardware-backed, anti-hammering authentication. **`plan.md` in the repo root is
-the single source of truth** — read it before proposing changes and keep it in sync.
+KeeStart sets up passwordless-at-login opening of a KeePassXC main database. It manages a
+private, tool-owned KDBX store (never opened by real KeePassXC) of main-DB credentials,
+with exactly one entry "active" at a time; the store's own master secret is
+protected by the platform's hardware-backed, anti-hammering authentication.
+**`plan.md` in the repo root is the single source of truth** — read it before proposing
+changes and keep it in sync.
 
 ## What this project is
 - Cross-platform (Windows, Linux, macOS) Rust tool.
 - Ships as **two binaries + one library** (Cargo workspace):
-  - `keestart-core` (lib) — kdbx, protector, pwgen, secret, config, store, autostart, handover.
+  - `keestart-core` (lib) — kdbx, protector, pwgen, secret, workdir, keepassxc, autostart,
+    handover.
   - `keestart-open` (bin) — the **login launcher**. GUI-less, minimal deps. Runs once at
     login and exits. This is the security-critical, frequently-run path.
-  - `keestart` (bin) — the GUI/management app (egui/eframe). The only binary that writes config.
+  - `keestart` (bin) — the GUI/management app (egui/eframe). The only binary that writes
+    the store.
 
 ## Core dataflow (must stay linear & one-directional)
-`autostart → keestart-open (no args) → load working dir (sealed blob + AutoOpen DB) →
-[Protector auth prompt] → unwrap secret → open AutoOpen DB in-process (keepass) → read the
-trusted keepassxc path from the settings entry → filter entries by IfDevice==hostname → for
-each main DB spawn <keepassxc-abs> --pw-stdin --keyfile <kf> <maindb> and pipe its password →
-zeroize → exit`
+`autostart → keestart-open (no args) → load working dir (sealed blob + store.kdbx) →
+[Protector auth prompt] → unwrap secret → open store.kdbx in-process (keepass) → read the
+trusted keepassxc path + the active-entry UUID from the settings record →
+resolve that entry's main-DB/keyfile paths → spawn ONE
+<keepassxc-abs> --pw-stdin [--keyfile <kf>] <maindb> and pipe its password → zeroize → exit`
 
-No IPC, no sockets, no network, no telemetry, no plugin/dynamic loading.
+Only ONE main DB is ever opened by `keestart-open` — there is no cascade, no loop, no
+multi-invocation. Switching which DB is active is a separate, GUI-only, attended flow (see
+plan.md's "Switch active DB flow") that locks + gracefully terminates any running
+`keepassxc` before relaunching with the newly active entry; `keestart-open` never does this.
+
+No sockets, no network, no telemetry, no plugin/dynamic loading beyond the one `keepassxc`
+child process spawn.
 
 ## Working directory & data model
 KeeStart owns a standard NON-roaming per-OS working dir (Windows `%LOCALAPPDATA%\KeeStart`,
 macOS `~/Library/Application Support/KeeStart`, Linux `~/.local/share/keestart`; resolved via
-`directories`, with a `KEESTART_HOME` override for tests only). It holds ONE auto-managed
-AutoOpen DB (`autoopen.kdbx`) and the Protector-wrapped (sealed) secret blob — NO config file.
-Settings (validated keepassxc absolute path, schema version) live INSIDE the AutoOpen DB as a
-reserved entry outside the `AutoOpen` group (integrity-protected by the KDBX HMAC); autostart
-status is queried from the OS. The user never chooses the AutoOpen DB path. Multi-DB = multiple
-entries in the one AutoOpen DB + per-entry `IfDevice`. Only `keestart` (GUI) writes the working
-dir; `keestart-open` only reads it. Perms: dir 0700, files 0600 (Unix) / restrictive per-user
-ACL (Windows).
+`directories`, with a `KEESTART_HOME` override for tests only). It holds ONE private KDBX
+store (`store.kdbx`) and the Protector-wrapped (sealed) secret blob — NO config file.
+`store.kdbx` is a **flat list** of main-DB entries (title, absolute main-DB path, absolute
+keyfile path (optional), password) — no group hierarchy, since real KeePassXC never opens
+this file (it's self-consumed only by `keestart-core`'s own `keepass`-crate code). One
+reserved settings record (kept alongside the entries, integrity-protected by the KDBX HMAC)
+holds: the validated absolute `keepassxc` path, schema version, and a single
+`active_entry` pointer (not keyed by hostname — the store is per-machine and non-roaming,
+so it only ever exists on the one machine that created it; assumes a genuinely local,
+non-shared working directory — an NFS-mounted/roaming `$HOME` is unsupported/undefined).
+Autostart status is queried live from the OS, not
+stored. The user never chooses the store's path. Only `keestart` (GUI) writes the working
+dir; `keestart-open` only reads it. Perms: dir 0700, files 0600 (Unix) / restrictive
+per-user ACL (Windows, but confirm default `%LOCALAPPDATA%` perms aren't already sufficient
+before adding custom ACL code).
 
 ## Entry & launch model
-- AutoOpen-group entries store ABSOLUTE main-DB and keyfile paths and support all shapes:
+- Store entries hold ABSOLUTE main-DB and keyfile paths and support all shapes:
   password-only, keyfile-only, or both (add `--keyfile` / pipe password only when present).
-  CR/hardware-protected main DBs are unsupported — detect and warn at Add time.
+  CR/hardware-protected main DBs are unsupported — detect and warn at Add time. Reject
+  duplicate main-DB paths at Add time. The first entry ever added auto-becomes active.
+  Removing the active entry must clear `active_entry` (never leave a dangling UUID).
 - Isolate the keepassxc launch in a `keepassxc` module (resolve validated absolute path +
-  spawn with `--pw-stdin`). KeePassXC is single-instance: ensure the instance is READY before
-  firing subsequent opens (cold-start race); a per-entry failure must not abort the rest.
+  spawn with `--pw-stdin`/optional `--keyfile`). This module also owns `--lock` invocation
+  and the per-OS graceful-terminate primitive (SIGTERM on Unix — confirmed caught by
+  KeePassXC's own signal handler; `WM_CLOSE` on Windows), used only by the GUI's switch
+  flow and feature-gated out of `keestart-open`.
+- KeePassXC's single-instance IPC only forwards file names to an already-running instance,
+  never credentials (confirmed in KeePassXC's own source) — this is *why* switching the
+  active DB requires terminating the running process first rather than trying to "add" a
+  second database to it. Never build code that assumes credentials can be forwarded to an
+  already-running `keepassxc` instance.
+- The switch flow fails closed on a slow/unresponsive `keepassxc` (bounded timeout, then a
+  clear error) — it must NEVER escalate to a forceful kill as a fallback. This is
+  deliberate: fewer code paths, no data-loss risk from a forced kill.
 - `keestart-open` fails quietly at login but LOGs (redacted); the GUI shows last-run status.
-- AutoOpen DB KDF cost can be LOW (the master password is full-entropy), keeping login fast.
-- Keep the login path minimal: KDBX-write and autostart-register live behind Cargo features
-  used only by the `keestart` GUI binary.
+- `store.kdbx` KDF cost can be LOW (the master secret is full-entropy), keeping login fast.
+- Keep the login path minimal: KDBX-write, autostart-register, and process-discovery/
+  graceful-terminate primitives live behind Cargo features used only by the `keestart` GUI
+  binary.
 
 ## Security rules (non-negotiable)
 - **Secrets via stdin only** to keepassxc — NEVER as command-line args (argv is world-visible).
 - **Never log secrets.** Wrap secrets in `secrecy::Secret`; `zeroize` all password buffers.
-- The AutoOpen master password is CSPRNG (`OsRng`, ≥256-bit), stored ONLY as a
+- The store's master secret is CSPRNG (`OsRng`, ≥256-bit), stored ONLY as a
   Protector-wrapped blob in a 0600 file. No plaintext, no silent fallback.
 - **Mandatory hardware-throttled auth** to unwrap: Windows Hello / macOS Touch ID·passcode /
   Linux TPM2+PIN. If no usable TPM 2.0 / Secure Enclave is present, **refuse** to enable
-  auto-open — do not add a software-KDF or no-prompt fallback.
-- Invoke `keepassxc` by a **validated absolute path** stored INSIDE the authenticated AutoOpen
-  DB (tamper-evident), not a plaintext config. Never rely on `PATH`.
-- `keestart-open` only **reads** the working dir (sealed blob + AutoOpen DB); both are
+  auto-open — do not add a software-KDF or no-prompt fallback. Probe this at GUI first
+  launch, before any Add-DB UI, so an unsupported machine is told immediately.
+- Invoke `keepassxc` by a **validated absolute path** stored INSIDE the authenticated
+  store's settings record (tamper-evident), not a plaintext config. Never rely on `PATH`.
+  If that path goes stale later, offer an explicit re-detect GUI action rather than failing
+  silently at login.
+- `keestart-open` only **reads** the working dir (sealed blob + `store.kdbx`); both are
   tamper-evident. Still validate entry-provided paths and fail closed.
 - Verify the user-supplied main-DB credentials actually open the main DB before storing.
+- Accept the documented residual risk that the Protector key id is not app-bound (any
+  process running as the same OS user could request the same auth prompt) — do not attempt
+  a bespoke per-OS mitigation for this; state it in the GUI's threat-model notice instead.
+- Hostname is not used anywhere in this design (the store is per-machine and non-roaming,
+  so there is nothing to disambiguate by host) — never introduce hostname-based logic
+  without updating `plan.md` first.
 - Keep the dependency set small and pinned; gate CI with `cargo audit` + `cargo deny`.
 
 ## Rust coding style
@@ -77,7 +116,7 @@ ACL (Windows).
 - **Structure:** small, single-responsibility functions (aim < ~40 lines); one responsibility
   per module; keep the public surface minimal — default to private, expose `pub(crate)`/`pub`
   deliberately. Split large files by concern.
-- **Types over primitives:** newtypes (e.g. `KeepassxcPath`, `Hostname`) instead of bare
+- **Types over primitives:** newtypes (e.g. `KeepassxcPath`) instead of bare
   `String`/`PathBuf` where meaning matters; make illegal states unrepresentable with enums;
   prefer `enum` state machines over boolean soup.
 - **Errors:** `thiserror` enums in `keestart-core`; `anyhow` only at binary boundaries. Use `?`

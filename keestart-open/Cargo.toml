@@ -1,0 +1,15 @@
+[package]
+name = "keestart-open"
+description = "KeeStart login launcher: one-shot, GUI-less process that unwraps the sealed secret and opens the active main KeePassXC database."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "keestart-open"
+path = "src/main.rs"
+
+[dependencies]
+keestart-core = { path = "../keestart-core" }

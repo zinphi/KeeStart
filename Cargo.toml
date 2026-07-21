@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["keestart-core", "keestart-open", "keestart"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["KeeStart contributors"]
+repository = "https://github.com/keestart/keestart"
+publish = false
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

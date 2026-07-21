@@ -1,0 +1,28 @@
+[package]
+name = "keestart-core"
+description = "Shared library for KeeStart: private KDBX store, protector, pwgen, secret, workdir, keepassxc, autostart, handover."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+directories = "6.0.0"
+getrandom = { version = "0.4.3", features = ["std"] }
+keepass = { version = "0.13.17", features = ["save_kdbx4"] }
+rust-argon2 = "3.0.0"
+secrecy = "0.10.3"
+sysinfo = "0.39.6"
+thiserror = "2.0.19"
+uuid = "1.24.0"
+zeroize = { version = "1.9.0", features = ["derive"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[target."cfg(windows)".dependencies]
+aes-gcm = "0.11.0"
+sha2 = "0.11.0"
+windows = { version = "0.62.2", features = ["Security_Credentials", "Security_Cryptography", "Storage_Streams", "Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
+winreg = "0.56.0"

@@ -1,0 +1,540 @@
+//! Resolve, validate, and spawn `keepassxc`.
+//!
+//! The graceful-terminate primitive used only by the GUI's switch-active-DB
+//! flow (SIGTERM on Unix / `WM_CLOSE` on Windows) is added in a later phase
+//! and is feature-gated out of the `keestart-open` login launcher (see
+//! plan.md's Architecture section).
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+
+use crate::secret::{ExposeSecret, SecretString};
+
+#[cfg(target_os = "windows")]
+const BINARY_NAME: &str = "keepassxc.exe";
+#[cfg(not(target_os = "windows"))]
+const BINARY_NAME: &str = "keepassxc";
+
+/// Errors from resolving the `keepassxc` binary.
+#[derive(Debug, thiserror::Error)]
+pub enum KeepassxcError {
+    /// No `keepassxc` binary was found on `PATH`, in known install
+    /// locations, or at the given override path.
+    #[error("could not find a keepassxc binary on PATH or in known install locations")]
+    NotFound,
+    /// An I/O error occurred while validating a candidate path, spawning the
+    /// process, or writing to its stdin.
+    #[error("keepassxc I/O error")]
+    Io(#[from] std::io::Error),
+    /// `keepassxc` itself reported failure (e.g. `--lock` exited non-zero).
+    #[error("keepassxc process error: {0}")]
+    Backend(String),
+}
+
+/// Resolve `keepassxc`'s validated absolute path.
+///
+/// Resolution order: an explicit `override_path` (e.g. a previously
+/// persisted, user-confirmed path) first, then `PATH`, then known per-OS
+/// install locations. Meant to be called ONCE at setup and the result
+/// persisted into the private store's settings record (see `kdbx`), never
+/// re-resolved implicitly at login.
+///
+/// # Errors
+/// Returns [`KeepassxcError::NotFound`] if no candidate resolves to an
+/// existing file, or [`KeepassxcError::Io`] if canonicalizing a candidate fails.
+pub fn resolve_path(override_path: Option<&Path>) -> Result<PathBuf, KeepassxcError> {
+    resolve_path_with(
+        override_path,
+        std::env::var_os("PATH"),
+        known_install_locations(),
+    )
+}
+
+fn resolve_path_with(
+    override_path: Option<&Path>,
+    path_env: Option<OsString>,
+    known_locations: Vec<PathBuf>,
+) -> Result<PathBuf, KeepassxcError> {
+    if let Some(path) = override_path {
+        return validate(path);
+    }
+    if let Some(path_env) = path_env {
+        if let Some(found) = std::env::split_paths(&path_env)
+            .map(|dir| dir.join(BINARY_NAME))
+            .find(|candidate| candidate.is_file())
+        {
+            return validate(&found);
+        }
+    }
+    for candidate in known_locations {
+        if candidate.is_file() {
+            return validate(&candidate);
+        }
+    }
+    Err(KeepassxcError::NotFound)
+}
+
+#[cfg(target_os = "windows")]
+fn known_install_locations() -> Vec<PathBuf> {
+    ["ProgramFiles", "ProgramFiles(x86)"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(|base| PathBuf::from(base).join("KeePassXC").join(BINARY_NAME))
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn known_install_locations() -> Vec<PathBuf> {
+    vec![PathBuf::from(
+        "/Applications/KeePassXC.app/Contents/MacOS/KeePassXC",
+    )]
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn known_install_locations() -> Vec<PathBuf> {
+    vec![
+        PathBuf::from("/usr/bin/keepassxc"),
+        PathBuf::from("/usr/local/bin/keepassxc"),
+        PathBuf::from("/var/lib/flatpak/exports/bin/org.keepassxc.KeePassXC"),
+        PathBuf::from("/snap/bin/keepassxc"),
+    ]
+}
+
+fn validate(path: &Path) -> Result<PathBuf, KeepassxcError> {
+    let absolute = path.canonicalize()?;
+    if absolute.is_file() {
+        Ok(absolute)
+    } else {
+        Err(KeepassxcError::NotFound)
+    }
+}
+
+/// Spawn exactly one `keepassxc --pw-stdin [--keyfile <kf>] <maindb>`,
+/// piping `password` to its stdin as a single line and then closing stdin.
+/// The password is NEVER passed as an argument (argv is world-visible).
+///
+/// Does not wait for the child to exit; the login path never waits at all,
+/// and the GUI's switch flow only uses this as a live credential check (a
+/// failed open surfaces as an early exit/error from the child, see plan.md).
+///
+/// # Errors
+/// Returns [`KeepassxcError::Io`] if the process cannot be spawned or its
+/// stdin cannot be written.
+pub fn spawn(
+    keepassxc_path: &Path,
+    main_db_path: &Path,
+    keyfile_path: Option<&Path>,
+    password: &SecretString,
+) -> Result<Child, KeepassxcError> {
+    let mut command = Command::new(keepassxc_path);
+    command.arg("--pw-stdin");
+    if let Some(keyfile) = keyfile_path {
+        command.arg("--keyfile").arg(keyfile);
+    }
+    command.arg(main_db_path).stdin(Stdio::piped());
+
+    let mut child = command.spawn()?;
+    // Guaranteed Some: we set `Stdio::piped()` immediately above.
+    let mut stdin = child
+        .stdin
+        .take()
+        .expect("stdin is Some because Stdio::piped() was set");
+    writeln!(stdin, "{}", password.expose_secret())?;
+    drop(stdin);
+    Ok(child)
+}
+
+/// Send `keepassxc --lock`.
+///
+/// Safe to call unconditionally: if no instance is running, `keepassxc`
+/// itself treats this as a harmless no-op and exits successfully (confirmed
+/// in `keepassxc`'s own source — see plan.md's "Verified KeePassXC
+/// CLI/process mechanics").
+///
+/// # Errors
+/// Returns [`KeepassxcError::Io`] if the process cannot be spawned/waited on,
+/// or [`KeepassxcError::Backend`] if it exits with a non-zero status.
+pub fn lock(keepassxc_path: &Path) -> Result<(), KeepassxcError> {
+    let status = Command::new(keepassxc_path)
+        .arg("--lock")
+        .stdin(Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(KeepassxcError::Backend(format!(
+            "--lock exited with {status}"
+        )))
+    }
+}
+
+/// The PID of a running `keepassxc` process, re-exported from `sysinfo` so
+/// callers don't need a direct dependency on it.
+pub use sysinfo::Pid;
+
+/// Detect whether `keepassxc` (at the given validated absolute path) is
+/// currently running for the current user, returning its PID if so.
+///
+/// Used by the GUI's switch-active-DB flow and by its passive "currently
+/// open: <title>" status indicator (see plan.md). Never used by
+/// `keestart-open`, which never needs to discover or touch other processes.
+#[must_use]
+pub fn is_running(keepassxc_path: &Path) -> Option<Pid> {
+    let mut system = sysinfo::System::new_all();
+    system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    system
+        .processes()
+        .values()
+        .find(|process| {
+            process
+                .exe()
+                .is_some_and(|exe| same_executable(exe, keepassxc_path))
+        })
+        .map(sysinfo::Process::pid)
+}
+
+/// Compares two executable paths for identity, tolerating platform-specific
+/// cosmetic differences that `Path`'s `PartialEq` treats as distinct but
+/// that refer to the same file: on Windows, `Path::canonicalize` prepends
+/// the `\\?\` extended-length prefix, but process-inspection APIs (as
+/// exposed by `sysinfo`) report the plain DOS path, and Windows paths are
+/// case-insensitive.
+fn same_executable(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        fn normalize(path: &Path) -> String {
+            let raw = path.to_string_lossy();
+            let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+            stripped.to_ascii_lowercase()
+        }
+        normalize(a) == normalize(b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Request a graceful close of the process at `pid` (SIGTERM on Unix,
+/// `WM_CLOSE` on Windows) and poll for its exit up to `timeout`.
+///
+/// Returns `true` if the process exited within `timeout`, `false` otherwise.
+/// Deliberately does NOT escalate to a forceful kill on timeout — a forced
+/// kill risks data loss and is a second, less-safe code path for marginal
+/// benefit (see plan.md's Switch active DB flow: fail closed, not forceful).
+#[must_use]
+pub fn graceful_terminate(pid: Pid, timeout: std::time::Duration) -> bool {
+    request_graceful_close(pid);
+
+    let deadline = std::time::Instant::now() + timeout;
+    let mut system = sysinfo::System::new_all();
+    loop {
+        system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+        if system.process(pid).is_none() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+#[cfg(unix)]
+fn request_graceful_close(pid: Pid) {
+    let mut system = sysinfo::System::new_all();
+    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+    if let Some(process) = system.process(pid) {
+        // `Signal::Term` is supported on all Unix platforms this crate
+        // targets; a `None` result (unsupported signal) is not possible
+        // here, but is harmless to ignore if it ever occurred.
+        process.kill_with(sysinfo::Signal::Term);
+    }
+}
+
+/// Windows graceful-close primitive: posts `WM_CLOSE` to every top-level
+/// window owned by `pid`'s process. Isolated FFI/`unsafe`, justified below.
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "Win32 window enumeration/messaging has no safe wrapper"
+)]
+fn request_graceful_close(pid: Pid) {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+    };
+
+    struct SearchState {
+        target_pid: u32,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        // SAFETY: `lparam` was set by `EnumWindows` below to a valid,
+        // still-alive `*const SearchState` for the duration of this call.
+        let state = unsafe { &*(lparam.0 as *const SearchState) };
+        let mut window_pid = 0u32;
+        // SAFETY: `hwnd` is a valid window handle supplied by `EnumWindows`;
+        // `window_pid` is a valid, writable `u32` out-parameter.
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut window_pid)) };
+        if window_pid == state.target_pid {
+            // SAFETY: `hwnd` is a valid window handle for this call's duration.
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
+        true.into()
+    }
+
+    let state = SearchState {
+        target_pid: pid.as_u32(),
+    };
+    // SAFETY: `enum_proc` only reads `state` through the raw pointer passed
+    // as `lparam`, and `state` outlives this call (it's a local that isn't
+    // dropped until after `EnumWindows` returns).
+    let _ = unsafe { EnumWindows(Some(enum_proc), LPARAM(std::ptr::addr_of!(state) as isize)) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn touch_executable(path: &Path) {
+        fs::write(path, b"#!/bin/sh\n").expect("write fake binary");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+    }
+
+    #[test]
+    fn override_path_wins_and_is_validated() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bin = tmp.path().join(BINARY_NAME);
+        touch_executable(&bin);
+
+        let resolved = resolve_path_with(Some(&bin), None, Vec::new()).expect("resolve");
+        assert_eq!(resolved, bin.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn found_via_path_env_when_no_override() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bin = tmp.path().join(BINARY_NAME);
+        touch_executable(&bin);
+        let path_env = std::env::join_paths([tmp.path()]).expect("join paths");
+
+        let resolved = resolve_path_with(None, Some(path_env), Vec::new()).expect("resolve");
+        assert_eq!(resolved, bin.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn found_via_known_install_locations_as_last_resort() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bin = tmp.path().join(BINARY_NAME);
+        touch_executable(&bin);
+
+        let resolved = resolve_path_with(None, None, vec![bin.clone()]).expect("resolve");
+        assert_eq!(resolved, bin.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn not_found_when_nothing_matches() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path_env = std::env::join_paths([tmp.path()]).expect("join paths");
+
+        let err = resolve_path_with(None, Some(path_env), Vec::new()).unwrap_err();
+        assert!(matches!(err, KeepassxcError::NotFound));
+    }
+
+    /// Write a fake `keepassxc` script into `dir` that records its argv and
+    /// the one line it reads from stdin into `capture_path`, then exits 0
+    /// (or non-zero if invoked with a lone `--lock` and `FAIL_LOCK` is baked
+    /// in, used by the `--lock`-failure test).
+    fn write_fake_keepassxc(dir: &Path, capture_path: &Path, fail: bool) -> PathBuf {
+        #[cfg(unix)]
+        {
+            let script = dir.join("fake_keepassxc.sh");
+            let exit_code = i32::from(fail);
+            fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\necho \"ARGV=$*\" > \"{}\"\nread PW\necho \"STDIN=$PW\" >> \"{}\"\nexit {exit_code}\n",
+                    capture_path.display(),
+                    capture_path.display(),
+                ),
+            )
+            .expect("write fake keepassxc script");
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+            script
+        }
+        #[cfg(windows)]
+        {
+            let script = dir.join("fake_keepassxc.bat");
+            let exit_code = i32::from(fail);
+            fs::write(
+                &script,
+                format!(
+                    "@echo off\r\n(echo ARGV=%*)> \"{}\"\r\nset /p PW=\r\n(echo STDIN=%PW%)>> \"{}\"\r\nexit /b {exit_code}\r\n",
+                    capture_path.display(),
+                    capture_path.display(),
+                ),
+            )
+            .expect("write fake keepassxc script");
+            script
+        }
+    }
+
+    #[test]
+    fn spawn_pipes_password_via_stdin_never_argv() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let capture = tmp.path().join("capture.txt");
+        let script = write_fake_keepassxc(tmp.path(), &capture, false);
+        let main_db = tmp.path().join("main.kdbx");
+        let keyfile = tmp.path().join("main.keyx");
+
+        let password = SecretString::from("hunter2".to_string());
+        let mut child = spawn(&script, &main_db, Some(&keyfile), &password).expect("spawn");
+        let status = child.wait().expect("wait");
+        assert!(status.success());
+
+        let captured = fs::read_to_string(&capture).expect("read capture");
+        assert!(captured.contains("--pw-stdin"));
+        assert!(captured.contains("--keyfile"));
+        assert!(captured.contains(&main_db.display().to_string()));
+        assert!(captured.contains(&keyfile.display().to_string()));
+        assert!(captured.contains("STDIN=hunter2"));
+        // The password must never appear as part of the recorded argv line.
+        let argv_line = captured.lines().next().expect("argv line");
+        assert!(!argv_line.contains("hunter2"));
+    }
+
+    #[test]
+    fn spawn_without_keyfile_omits_the_flag() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let capture = tmp.path().join("capture.txt");
+        let script = write_fake_keepassxc(tmp.path(), &capture, false);
+        let main_db = tmp.path().join("main.kdbx");
+
+        let password = SecretString::from("hunter2".to_string());
+        let mut child = spawn(&script, &main_db, None, &password).expect("spawn");
+        child.wait().expect("wait");
+
+        let captured = fs::read_to_string(&capture).expect("read capture");
+        assert!(!captured.lines().next().unwrap().contains("--keyfile"));
+    }
+
+    #[test]
+    fn lock_succeeds_when_process_reports_success() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let capture = tmp.path().join("capture.txt");
+        let script = write_fake_keepassxc(tmp.path(), &capture, false);
+
+        // `lock` doesn't feed stdin, so the fake script's `read` gets EOF
+        // immediately; that's still a clean (empty) read, not an error.
+        lock(&script).expect("lock should succeed");
+    }
+
+    #[test]
+    fn lock_surfaces_a_backend_error_on_nonzero_exit() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let capture = tmp.path().join("capture.txt");
+        let script = write_fake_keepassxc(tmp.path(), &capture, true);
+
+        let err = lock(&script).unwrap_err();
+        assert!(matches!(err, KeepassxcError::Backend(_)));
+    }
+
+    /// Spawns a real, long-lived, native (non-shell-wrapped) OS executable
+    /// from a fresh per-call copy so `Process::exe()` reports a stable,
+    /// comparable, test-unique path: a shell script would actually run
+    /// under an interpreter (whose exe path wouldn't match the script
+    /// path), and reusing the shared system binary path directly would let
+    /// parallel tests observe each other's processes.
+    #[cfg(windows)]
+    fn spawn_long_lived_process() -> (std::process::Child, tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dest = tmp.path().join("keestart_test_ping.exe");
+        fs::copy(r"C:\Windows\System32\PING.EXE", &dest).expect("copy ping.exe");
+        let child = Command::new(&dest)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        (
+            child,
+            tmp,
+            dest.canonicalize().expect("canonicalize ping path"),
+        )
+    }
+
+    #[cfg(unix)]
+    fn spawn_long_lived_process() -> (std::process::Child, tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dest = tmp.path().join("keestart_test_sleep");
+        fs::copy("/bin/sleep", &dest).expect("copy sleep");
+        let child = Command::new(&dest).arg("30").spawn().expect("spawn sleep");
+        (
+            child,
+            tmp,
+            dest.canonicalize().expect("canonicalize sleep path"),
+        )
+    }
+
+    #[test]
+    fn is_running_detects_a_running_process_by_exe_path() {
+        let (mut child, _tmp, exe_path) = spawn_long_lived_process();
+
+        let pid = is_running(&exe_path).expect("process should be detected as running");
+        assert_eq!(pid.as_u32(), child.id());
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn is_running_returns_none_for_a_path_nothing_is_running_from() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bin = tmp.path().join(BINARY_NAME);
+        touch_executable(&bin);
+
+        assert!(is_running(&bin).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn graceful_terminate_succeeds_via_sigterm() {
+        let (mut child, _tmp, exe_path) = spawn_long_lived_process();
+        let pid = is_running(&exe_path).expect("process should be running");
+
+        let exited = graceful_terminate(pid, std::time::Duration::from_secs(5));
+        assert!(
+            exited,
+            "SIGTERM should gracefully stop a plain `sleep` process"
+        );
+
+        let _ = child.wait();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn graceful_terminate_times_out_for_a_windowless_console_process() {
+        let (mut child, _tmp, exe_path) = spawn_long_lived_process();
+        let pid = is_running(&exe_path).expect("process should be running");
+
+        // A console-only process (no top-level window) can never receive
+        // WM_CLOSE, so this must fail closed (time out) rather than
+        // escalate to a forceful kill.
+        let exited = graceful_terminate(pid, std::time::Duration::from_millis(500));
+        assert!(
+            !exited,
+            "a windowless console process has no window to receive WM_CLOSE"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
