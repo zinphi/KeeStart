@@ -149,6 +149,45 @@ impl Store {
         Ok(id)
     }
 
+    /// Update an existing entry's fields in place, keeping its id (and the
+    /// `active_entry` pointer, if it points at this entry) intact.
+    ///
+    /// Rejects a `main_db_path` already registered under a DIFFERENT entry
+    /// (re-registering the same path on the same entry is of course fine).
+    /// A `None` keyfile clears any previously stored one.
+    ///
+    /// # Errors
+    /// Returns [`KdbxError::DuplicatePath`] if `main_db_path` is registered
+    /// under another entry, or [`KdbxError::EntryNotFound`] if `id` is unknown.
+    pub fn update_entry(
+        &mut self,
+        id: Uuid,
+        title: &str,
+        main_db_path: &Path,
+        keyfile_path: Option<&Path>,
+        password: &SecretString,
+    ) -> Result<(), KdbxError> {
+        if self
+            .entries()
+            .any(|e| e.id != id && e.main_db_path == main_db_path)
+        {
+            return Err(KdbxError::DuplicatePath);
+        }
+        let mut entry = self
+            .db
+            .entry_mut(EntryId::from_uuid(id))
+            .ok_or(KdbxError::EntryNotFound)?;
+        entry.set_unprotected(fields::TITLE, title);
+        entry.set_unprotected(FIELD_MAIN_DB_PATH, path_to_string(main_db_path));
+        if let Some(keyfile) = keyfile_path {
+            entry.set_unprotected(FIELD_KEYFILE_PATH, path_to_string(keyfile));
+        } else {
+            entry.fields.remove(FIELD_KEYFILE_PATH);
+        }
+        entry.set_protected(fields::PASSWORD, password.expose_secret());
+        Ok(())
+    }
+
     /// Remove an entry. If it was the active entry, `active_entry` is cleared
     /// too (never left dangling).
     ///
@@ -181,15 +220,22 @@ impl Store {
 
     /// Fetch the password for a specific entry, for spawning `keepassxc`.
     ///
+    /// An entry whose Password field is MISSING yields an empty password, not
+    /// an error: keepass-rs does not round-trip empty protected values, so a
+    /// keyfile-only entry (empty password written at Add time) comes back
+    /// without the field. This is lossless — KeePassXC itself treats an empty
+    /// password and no password identically (no password key component).
+    ///
     /// # Errors
-    /// Returns [`KdbxError::EntryNotFound`] if no such entry (or no password) exists.
+    /// Returns [`KdbxError::EntryNotFound`] if no such entry exists.
     pub fn entry_password(&self, id: Uuid) -> Result<SecretString, KdbxError> {
         let entry = self
             .db
             .entry(EntryId::from_uuid(id))
             .ok_or(KdbxError::EntryNotFound)?;
-        let password = entry.get_password().ok_or(KdbxError::EntryNotFound)?;
-        Ok(SecretString::from(password.to_string()))
+        Ok(SecretString::from(
+            entry.get_password().unwrap_or_default().to_string(),
+        ))
     }
 
     /// The currently active entry, if any is configured.
@@ -256,6 +302,13 @@ impl Store {
 /// unsupported by this tool and are not specially detected here — opening
 /// one will simply fail the same way wrong credentials would.
 ///
+/// An EMPTY `password` is valid input and means "no password component at
+/// all" — this is KeePassXC's own semantic (its unlock dialog and
+/// `--pw-stdin` treat an empty password identically), and is how keyfile-only
+/// databases are verified. Feeding SHA-256("") into the composite key instead
+/// would never match such a database. (Databases with neither password nor
+/// keyfile are unsupported: keepass-rs refuses an empty composite key.)
+///
 /// # Errors
 /// Returns [`KdbxError::Open`] if the main database (or keyfile) cannot be
 /// read, or cannot be decrypted with the given credentials.
@@ -264,7 +317,11 @@ pub fn verify_main_db_credentials(
     keyfile_path: Option<&Path>,
     password: &SecretString,
 ) -> Result<(), KdbxError> {
-    let mut key = DatabaseKey::new().with_password(password.expose_secret());
+    let mut key = DatabaseKey::new();
+    let password_str = password.expose_secret();
+    if !password_str.is_empty() {
+        key = key.with_password(password_str);
+    }
     if let Some(keyfile_path) = keyfile_path {
         let mut keyfile = File::open(keyfile_path).map_err(DatabaseOpenError::from)?;
         key = key
@@ -303,6 +360,103 @@ mod tests {
             .expect("add entry");
         assert_eq!(store.active_entry(), Some(id));
         assert_eq!(store.schema_version().as_deref(), Some(SCHEMA_VERSION));
+    }
+
+    #[test]
+    fn update_entry_changes_fields_and_keeps_id_and_active_pointer() {
+        let mut store = Store::new();
+        let id = store
+            .add_entry(
+                "Work",
+                &PathBuf::from("/dbs/work.kdbx"),
+                None,
+                &pw("hunter2"),
+            )
+            .expect("add entry");
+        store
+            .update_entry(
+                id,
+                "Work 2",
+                &PathBuf::from("/dbs/work2.kdbx"),
+                Some(&PathBuf::from("/dbs/work2.keyx")),
+                &pw("hunter3"),
+            )
+            .expect("update entry");
+        let entry = store.entries().find(|e| e.id == id).expect("entry present");
+        assert_eq!(entry.title, "Work 2");
+        assert_eq!(entry.main_db_path, PathBuf::from("/dbs/work2.kdbx"));
+        assert_eq!(entry.keyfile_path, Some(PathBuf::from("/dbs/work2.keyx")));
+        assert_eq!(store.entry_password(id).unwrap().expose_secret(), "hunter3");
+        assert_eq!(store.active_entry(), Some(id));
+    }
+
+    #[test]
+    fn update_entry_rejects_a_path_used_by_another_entry() {
+        let mut store = Store::new();
+        store
+            .add_entry("Work", &PathBuf::from("/dbs/work.kdbx"), None, &pw("a"))
+            .expect("add entry");
+        let second = store
+            .add_entry(
+                "Personal",
+                &PathBuf::from("/dbs/personal.kdbx"),
+                None,
+                &pw("b"),
+            )
+            .expect("add entry");
+        let err = store
+            .update_entry(
+                second,
+                "Personal",
+                &PathBuf::from("/dbs/work.kdbx"),
+                None,
+                &pw("b"),
+            )
+            .unwrap_err();
+        assert!(matches!(err, KdbxError::DuplicatePath));
+        // Keeping the SAME path on the SAME entry is not a duplicate.
+        store
+            .update_entry(
+                second,
+                "Personal renamed",
+                &PathBuf::from("/dbs/personal.kdbx"),
+                None,
+                &pw("b"),
+            )
+            .expect("same-path update on the same entry is allowed");
+    }
+
+    #[test]
+    fn update_entry_can_clear_the_keyfile() {
+        let mut store = Store::new();
+        let id = store
+            .add_entry(
+                "Work",
+                &PathBuf::from("/dbs/work.kdbx"),
+                Some(&PathBuf::from("/dbs/work.keyx")),
+                &pw("a"),
+            )
+            .expect("add entry");
+        store
+            .update_entry(id, "Work", &PathBuf::from("/dbs/work.kdbx"), None, &pw("a"))
+            .expect("update entry");
+        let entry = store.entries().find(|e| e.id == id).expect("entry present");
+        assert_eq!(entry.keyfile_path, None);
+    }
+
+    #[test]
+    fn update_entry_unknown_id_is_entry_not_found() {
+        let mut store = Store::new();
+        let err = store
+            .update_entry(
+                Uuid::new_v4(),
+                "X",
+                &PathBuf::from("/dbs/x.kdbx"),
+                None,
+                &pw("a"),
+            )
+            .unwrap_err();
+        assert!(matches!(err, KdbxError::EntryNotFound));
     }
 
     #[test]
@@ -447,5 +601,57 @@ mod tests {
         let err =
             verify_main_db_credentials(&main_db_path, None, &pw("wrong-password")).unwrap_err();
         assert!(matches!(err, KdbxError::Open(_)));
+    }
+
+    #[test]
+    fn verify_main_db_credentials_supports_keyfile_only_databases() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // A 32-byte raw keyfile (one of the keyfile formats KeePassXC supports).
+        let keyfile_path = tmp.path().join("main.keyx");
+        std::fs::write(&keyfile_path, [42u8; 32]).expect("write keyfile");
+
+        let main_db_path = tmp.path().join("main.kdbx");
+        let mut keyfile = File::open(&keyfile_path).expect("open keyfile");
+        let write_key = DatabaseKey::new()
+            .with_keyfile(&mut keyfile)
+            .expect("read keyfile");
+        let main_db = KpDatabase::new();
+        let mut file = File::create(&main_db_path).expect("create main db file");
+        main_db.save(&mut file, write_key).expect("save main db");
+        drop(file);
+
+        // KeePassXC semantics: an empty password means NO password component,
+        // which is exactly how a keyfile-only database must be opened.
+        verify_main_db_credentials(&main_db_path, Some(&keyfile_path), &pw(""))
+            .expect("keyfile-only database should verify with an empty password");
+        assert!(
+            verify_main_db_credentials(&main_db_path, Some(&keyfile_path), &pw("nope")).is_err(),
+            "a bogus password on top of the keyfile must still fail"
+        );
+        assert!(
+            verify_main_db_credentials(&main_db_path, None, &pw("")).is_err(),
+            "the keyfile alone is required; no credentials must fail"
+        );
+    }
+
+    #[test]
+    fn empty_entry_password_roundtrips_through_save_and_open() {
+        let mut store = Store::new();
+        let id = store
+            .add_entry(
+                "Keyfile-only",
+                &PathBuf::from("/dbs/keyfile-only.kdbx"),
+                Some(&PathBuf::from("/dbs/main.keyx")),
+                &pw(""),
+            )
+            .expect("add entry");
+
+        let master = pw("store-master-secret");
+        let mut buf = Vec::new();
+        store.save(&mut buf, &master).expect("save store");
+        let mut cursor = std::io::Cursor::new(buf);
+        let reopened = Store::open(&mut cursor, &master).expect("open store");
+
+        assert_eq!(reopened.entry_password(id).unwrap().expose_secret(), "");
     }
 }

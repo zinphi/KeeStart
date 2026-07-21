@@ -339,12 +339,21 @@ behind Cargo features used only by `keestart`.
 3. Show an explicit in-app warning first: switching will close the running KeePassXC
    session; save unsaved changes. This sets expectations before KeePassXC's own
    save-changes prompt, if any, can appear (see `DatabaseWidget::lock()` behavior above).
-4. Send `keepassxc --lock` (safe unconditionally — no-ops cleanly if nothing is running).
+4. Send `keepassxc --lock` as BEST-EFFORT only — it is not fatally relied upon: although a
+   clean no-op when nothing is running, it can spuriously exit non-zero against a running
+   instance (observed when the instance's databases are already locked and its IPC then
+   errors out). Ignore its result and continue: a locked/unmodified instance closes cleanly
+   regardless, and a modified instance's own save-changes prompt fails closed via step 5's
+   timeout.
 5. Request graceful process exit: SIGTERM (Unix) or post `WM_CLOSE` to its window
-   (Windows). Poll for exit with a bounded timeout (a few seconds). **If it has not exited
-   by the timeout, FAIL the switch with a clear error ("close KeePassXC manually and
-   retry") — no forceful kill/fallback.** Deliberate: a forced kill risks data loss and adds
-   a second, less-safe code path for marginal benefit; failing closed is simpler and safer.
+   (Windows). Poll for exit with a bounded timeout (a few seconds). If the timeout expires
+   but the process turns out to have exited shortly after (already-locked databases were
+   observed to close a few seconds LATE), the switch PROCEEDS with a warning in the result
+   message ("took longer than expected to close") instead of a false failure. **Only an
+   instance still genuinely running after that short grace period FAILS the switch with a
+   clear error ("close KeePassXC manually and retry") — no forceful kill/fallback.**
+   Deliberate: a forced kill risks data loss and adds a second, less-safe code path for
+   marginal benefit; failing closed is simpler and safer.
 6. Update `active_entry` in the settings record.
 7. Cold-start the newly active entry (same single-invocation logic as `keestart-open`) —
    this doubles as a live credential check: a stale/broken stored password or keyfile
@@ -419,14 +428,28 @@ binary-planting).
   keepassxc absolute path (once) → verify supplied creds actually open the DB → reject if
   the same absolute path is already registered → ensure working dir + `store.kdbx` exist
   (generate + seal master secret on first run) → write/update the entry (auto-marks itself
-  active if it's the first entry ever) → ensure autostart registered.
-- **List**: managed main-DB entries (titles/paths only; no passwords shown); shows which
-  entry is active and a passive "currently open: <title>" status
-  (reusing the switch flow's process-discovery call).
+  active if it's the first entry ever) → ensure autostart registered. An empty password is
+  valid for keyfile-only DBs: verification then uses NO password component at all, matching
+  KeePassXC's own empty-password semantics (SHA-256("") as a key component would never
+  match). The typed password is revealed only while a hold-to-reveal button is pressed;
+  after the entry is added, its password is never displayed anywhere again.
+- **List**: selectable list of managed main-DB entries (titles/paths only; no passwords
+  shown); shows which entry is active and a passive "currently open" marker
+  (reusing the switch flow's process-discovery call). **Add / Remove / Activate buttons
+  sit directly next to the list** and act on its current selection.
 - **Remove** one entry — if it was the active entry, clear `active_entry` too.
+- **Modify** one entry (title, paths, keyfile, password) in place, keeping its id and the
+  `active_entry` pointer. The stored password is NEVER displayed: the form's password field
+  starts empty and leaving it empty keeps the current password. As with Add, the resulting
+  credential combination is verified against the database before saving, and a path already
+  registered under a DIFFERENT entry is rejected.
 - **Set active** → triggers the Switch Active DB flow above.
 - **Reset all**: remove autostart + Protector key + wipe the working dir (`store.kdbx` +
   blob); run this BEFORE uninstalling the binaries (else autostart + Protector key orphan).
+  An info window appears first, explaining that only KeeStart's locally stored secrets are
+  deleted — the main database files on disk always stay intact. KeeStart never deletes
+  anything it did not create itself; there is deliberately NO option to remove the main
+  database files.
 - Autostart toggle. Threat-model notice (residual risks from Protection Model section,
   stated plainly, not buried).
 

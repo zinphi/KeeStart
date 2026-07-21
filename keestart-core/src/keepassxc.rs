@@ -9,6 +9,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
 use crate::secret::{ExposeSecret, SecretString};
 
@@ -31,6 +32,9 @@ pub enum KeepassxcError {
     /// `keepassxc` itself reported failure (e.g. `--lock` exited non-zero).
     #[error("keepassxc process error: {0}")]
     Backend(String),
+    /// The `--lock` command timed out.
+    #[error("keepassxc --lock timed out after {0}s")]
+    LockTimeout(u64),
 }
 
 /// Resolve `keepassxc`'s validated absolute path.
@@ -141,7 +145,18 @@ pub fn spawn(
         .stdin
         .take()
         .expect("stdin is Some because Stdio::piped() was set");
-    writeln!(stdin, "{}", password.expose_secret())?;
+
+    #[cfg(windows)]
+    {
+        let ansi_pw = to_ansi(password.expose_secret());
+        stdin.write_all(&ansi_pw)?;
+        stdin.write_all(b"\n")?;
+    }
+    #[cfg(not(windows))]
+    {
+        writeln!(stdin, "{}", password.expose_secret())?;
+    }
+
     drop(stdin);
     Ok(child)
 }
@@ -170,6 +185,47 @@ pub fn lock(keepassxc_path: &Path) -> Result<(), KeepassxcError> {
     }
 }
 
+/// Send `keepassxc --lock` with a timeout.
+///
+/// Same semantics as [`lock`], but the subprocess is killed if it does not
+/// exit within `timeout`. This prevents the `--lock` command from blocking
+/// the caller indefinitely when KeePassXC is unresponsive.
+///
+/// # Errors
+/// Returns [`KeepassxcError::LockTimeout`] if the subprocess does not exit
+/// within `timeout`, or the same errors as [`lock`] otherwise.
+pub fn lock_with_timeout(keepassxc_path: &Path, timeout: Duration) -> Result<(), KeepassxcError> {
+    let mut child = Command::new(keepassxc_path)
+        .arg("--lock")
+        .stdin(Stdio::null())
+        .spawn()?;
+
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                } else {
+                    return Err(KeepassxcError::Backend(format!(
+                        "--lock exited with {status}"
+                    )));
+                }
+            }
+            Ok(None) => {
+                // Still running; check timeout.
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(KeepassxcError::LockTimeout(timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(KeepassxcError::Io(e)),
+        }
+    }
+}
+
 /// The PID of a running `keepassxc` process, re-exported from `sysinfo` so
 /// callers don't need a direct dependency on it.
 pub use sysinfo::Pid;
@@ -193,6 +249,14 @@ pub fn is_running(keepassxc_path: &Path) -> Option<Pid> {
                 .is_some_and(|exe| same_executable(exe, keepassxc_path))
         })
         .map(sysinfo::Process::pid)
+}
+
+/// Check whether a process with the given PID is still alive.
+#[must_use]
+pub fn is_running_by_pid(pid: Pid) -> bool {
+    let mut system = sysinfo::System::new_all();
+    system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+    system.process(pid).is_some()
 }
 
 /// Compares two executable paths for identity, tolerating platform-specific
@@ -242,14 +306,18 @@ pub fn graceful_terminate(pid: Pid, timeout: std::time::Duration) -> bool {
     }
 }
 
+/// Send a graceful close request to the process at `pid` without waiting.
+/// This is a fire-and-forget signal: SIGTERM on Unix, WM_CLOSE on Windows.
+/// The caller should then poll `is_running_by_pid` to detect when the process exits.
+pub fn request_close(pid: Pid) {
+    request_graceful_close(pid);
+}
+
 #[cfg(unix)]
 fn request_graceful_close(pid: Pid) {
     let mut system = sysinfo::System::new_all();
     system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
     if let Some(process) = system.process(pid) {
-        // `Signal::Term` is supported on all Unix platforms this crate
-        // targets; a `None` result (unsupported signal) is not possible
-        // here, but is harmless to ignore if it ever occurred.
         process.kill_with(sysinfo::Signal::Term);
     }
 }
@@ -293,6 +361,18 @@ fn request_graceful_close(pid: Pid) {
     // as `lparam`, and `state` outlives this call (it's a local that isn't
     // dropped until after `EnumWindows` returns).
     let _ = unsafe { EnumWindows(Some(enum_proc), LPARAM(std::ptr::addr_of!(state) as isize)) };
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn to_ansi(s: &str) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Globalization::{WideCharToMultiByte, CP_ACP};
+
+    let wide: Vec<u16> = std::ffi::OsStr::new(s).encode_wide().collect();
+    let mut buf = vec![0u8; wide.len() * 2]; // Sufficient for CP_ACP
+    let len = unsafe { WideCharToMultiByte(CP_ACP, 0, &wide, Some(&mut buf), None, None) };
+    buf[..len as usize].to_vec()
 }
 
 #[cfg(test)]
@@ -361,7 +441,7 @@ mod tests {
             fs::write(
                 &script,
                 format!(
-                    "#!/bin/sh\necho \"ARGV=$*\" > \"{}\"\nread PW\necho \"STDIN=$PW\" >> \"{}\"\nexit {exit_code}\n",
+                    "#!/bin/sh\necho \"ARGV=$*\" > \"{}\"\r\nread PW\necho \"STDIN=$PW\" >> \"{}\"\r\nexit {exit_code}\r\n",
                     capture_path.display(),
                     capture_path.display(),
                 ),
@@ -445,6 +525,25 @@ mod tests {
         let script = write_fake_keepassxc(tmp.path(), &capture, true);
 
         let err = lock(&script).unwrap_err();
+        assert!(matches!(err, KeepassxcError::Backend(_)));
+    }
+
+    #[test]
+    fn lock_with_timeout_succeeds_when_process_exits_quickly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let capture = tmp.path().join("capture.txt");
+        let script = write_fake_keepassxc(tmp.path(), &capture, false);
+
+        lock_with_timeout(&script, Duration::from_secs(5)).expect("lock should succeed");
+    }
+
+    #[test]
+    fn lock_with_timeout_surfaces_backend_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let capture = tmp.path().join("capture.txt");
+        let script = write_fake_keepassxc(tmp.path(), &capture, true);
+
+        let err = lock_with_timeout(&script, Duration::from_secs(5)).unwrap_err();
         assert!(matches!(err, KeepassxcError::Backend(_)));
     }
 
@@ -535,6 +634,22 @@ mod tests {
         );
 
         let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn graceful_terminate_with_retry_succeeds_when_process_exits_quickly() {
+        let (mut child, _tmp, exe_path) = spawn_long_lived_process();
+        let pid = is_running(&exe_path).expect("process should be running");
+
+        let exited = graceful_terminate_with_retry(
+            pid,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(2),
+        );
+        assert!(exited, "process should exit within the combined timeout");
+
         let _ = child.wait();
     }
 }
