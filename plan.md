@@ -275,9 +275,18 @@ TWO binaries + one shared lib (Cargo workspace) — keeps the frequently-run log
   ONLY, never argv. If no active entry is configured, or an instance is
   already unexpectedly running, log (redacted) and exit quietly — no retry, no forceful
   action from the login path (fail before fallback).
-- `keestart` (bin, GUI/management — links egui): add/list/remove main-DB entries, set the
-  active entry (triggers the Switch active DB flow below), autostart toggle,
-  reset-all, threat-model notice. Only THIS binary WRITES the working dir.
+- `keestart` (bin, GUI/management — links egui): add/list/remove/modify main-DB entries,
+  set the active entry (triggers the Switch active DB flow below), Close KeePassXC,
+  autostart toggle, reset-all. Only THIS binary WRITES the working dir.
+
+Screens (state machine in `Screen` enum):
+- `Screen::Fatal` — unrecoverable error (workdir resolution failure, etc.)
+- `Screen::Refused` — no hardware-backed auth available (TPM/SEP absent)
+- `Screen::Locked` — store exists, needs unlock (calls `protector.unwrap`)
+- `Screen::Initialize` — guided first-run setup with two-step init (① provision TPM key,
+  ② seal master secret). Each step is a separate "Authenticate" button with its own
+  tooltip. After completion, store is in memory and transitions to `Screen::Main`.
+- `Screen::Main(Box<MainScreen>)` — the management screen
 
 Dataflow is linear and one-directional (no IPC, no sockets, no network, no plugins):
 autostart → keestart-open → [Protector auth] → keepass read → spawn keepassxc → exit.
@@ -304,10 +313,11 @@ Modules (all in `keestart-core` unless noted):
   accepted as a low-probability race — writes only happen on rare, explicit user actions,
   not worth an advisory file lock.)
 - `protector` — ONE backend per OS {WindowsHello, MacSecureEnclave, TpmPin}: `provision`
-  (create device key + wrap secret), `unwrap` (auth-gated), `delete` (deprovision on Reset),
-  `capability` probe (TPM/SEP present) — absent ⇒ refuse. Fixed deterministic key id. The
-  GUI should run this probe on first launch, before any Add-DB UI is shown, so an
-  unsupported machine is told clearly and immediately (fail fast, not after data entry).
+  (create device key), `wrap` (seal a secret with that key), `unwrap` (auth-gated),
+  `delete` (deprovision on Reset), `capability` probe (TPM/SEP present) — absent ⇒ refuse.
+  Fixed deterministic key id (`KEY_ID`). The GUI runs this probe on first launch, before
+  any Add-DB UI is shown, so an unsupported machine is told clearly and immediately (fail
+  fast, not after data entry).
   TpmPin's `provision` also sets the TPM lockout-hierarchy auth to a random, immediately
   discarded value (never retained) so DA lockout can only ever be cleared by waiting out
   `recoveryTime` — not by KeeStart, an admin, or anyone else (see Protection model).
@@ -319,8 +329,8 @@ Modules (all in `keestart-core` unless noted):
 - `keepassxc` — resolve+validate the keepassxc absolute path (PATH + known dirs + override)
   and spawn it (`--pw-stdin`, optional `--keyfile`), piping the password via stdin ONLY;
   also owns `--lock` invocation and the per-OS graceful-terminate primitive (SIGTERM on
-  Unix; `WM_CLOSE` on Windows) used only by the GUI's switch flow, feature-gated out of
-  `keestart-open`. Isolates the security-critical process launch/lifecycle logic.
+  Unix; `WM_CLOSE` on Windows) used only by the GUI's switch/close flow, feature-gated out
+  of `keestart-open`. Isolates the security-critical process launch/lifecycle logic.
 - `handover` — the one-shot open logic (unwrap → open store → resolve this host's active
   entry → single `keepassxc` spawn), shared by `keestart-open` and the GUI's initial
   "Open now". The Switch active DB flow (below) is GUI-only and layers on top of this, not
@@ -332,36 +342,29 @@ To keep the login path minimal, `keestart-open` compiles only what it needs (kdb
 autostart-register, and the process-discovery/terminate primitives used for switching sit
 behind Cargo features used only by `keestart`.
 
-## Switch active DB flow (GUI-only, attended — never part of `keestart-open`)
+## Switch/Close active DB flow (GUI-only, attended — never part of `keestart-open`)
+### Switch (reload/activate different entry)
 1. No-op if the target entry is already active and KeePassXC is already running for it.
-2. Detect whether `keepassxc` is currently running for this user (process enumeration by
-   validated path, e.g. via the `sysinfo` crate). If not running, skip to step 6.
-3. Show an explicit in-app warning first: switching will close the running KeePassXC
-   session; save unsaved changes. This sets expectations before KeePassXC's own
-   save-changes prompt, if any, can appear (see `DatabaseWidget::lock()` behavior above).
-4. Send `keepassxc --lock` as BEST-EFFORT only — it is not fatally relied upon: although a
-   clean no-op when nothing is running, it can spuriously exit non-zero against a running
-   instance (observed when the instance's databases are already locked and its IPC then
-   errors out). Ignore its result and continue: a locked/unmodified instance closes cleanly
-   regardless, and a modified instance's own save-changes prompt fails closed via step 5's
-   timeout.
-5. Request graceful process exit: SIGTERM (Unix) or post `WM_CLOSE` to its window
-   (Windows). Poll for exit with a bounded timeout (a few seconds). If the timeout expires
-   but the process turns out to have exited shortly after (already-locked databases were
-   observed to close a few seconds LATE), the switch PROCEEDS with a warning in the result
-   message ("took longer than expected to close") instead of a false failure. **Only an
-   instance still genuinely running after that short grace period FAILS the switch with a
-   clear error ("close KeePassXC manually and retry") — no forceful kill/fallback.**
-   Deliberate: a forced kill risks data loss and adds a second, less-safe code path for
-   marginal benefit; failing closed is simpler and safer.
-6. Update `active_entry` in the settings record.
-7. Cold-start the newly active entry (same single-invocation logic as `keestart-open`) —
-   this doubles as a live credential check: a stale/broken stored password or keyfile
-   surfaces immediately as a failed open, so no separate proactive "Verify now" feature is
-   needed on top of this and the reactive last-run-status logging.
-8. Report success/failure in the GUI. Reuse the same process-discovery call from step 2 to
-   drive a passive "currently open: <title>" status indicator elsewhere in the GUI — nearly
-   free since the detection code already has to exist for this flow.
+2. Detect whether `keepassxc` is currently running for this user via `keepassxc::is_running`.
+   If not running, skip to step 6.
+3. Show an explicit inline orange warning: switching will close the running KeePassXC
+   session; save unsaved changes.
+4. Fire `keepassxc --lock` as best-effort (harmless no-op if nothing is running).
+5. Post `WM_CLOSE` (Windows) / send `SIGTERM` (Unix) as `keepassxc::request_close()`.
+   Poll each frame via `tick_switch()` which checks `keepassxc::is_running_by_pid()`
+   and a deadline. The `SwitchPhase::Closing` state machine runs entirely in the
+   frameloop — no blocking threads or `std::thread::sleep()`.
+6. If the process exits in time, cold-start the target entry. If the deadline expires,
+   show an error: "close KeePassXC manually and retry".
+### Close (without reopening)
+1. Same close logic as switch: fire `--lock` + `request_close()`, poll via
+   `SwitchPhase::Closing` state machine. No target is spawned after exit.
+
+## Inactivity timeout
+When the store is unlocked, an inactivity counter starts (default 60s, adjustable 10–300s
+via slider). On any user interaction (button click or keyboard event), the counter resets.
+After the timeout elapses without interaction, the store is automatically locked (returns to
+`Screen::Locked`). The countdown is displayed in the Auth section as `Auto-lock: Xs / Ys`.
 
 ## Platform integration (per-user, no admin)
 Tool-managed working dir (NON-roaming — the wrapped secret is TPM/SEP device-bound and must
@@ -422,36 +425,50 @@ binary-planting).
     the last-run status. Loud in the GUI, quiet-but-logged at login.
 
 ## GUI features
-- **First launch**: probe TPM/SEP capability immediately, before any Add-DB UI is shown —
-  refuse cleanly with a clear message if absent (fail fast, no partial setup state).
-- **Add main DB**: form (path, optional keyfile, password). Flow: resolve+validate
+- **First launch → Initialize screen**: probe TPM/SEP capability immediately, before any
+  Add-DB UI is shown — refuse cleanly with a clear message if absent (fail fast, no partial
+  setup state). If capability is present with no existing store, show the `Screen::Initialize`
+  screen with title, auth section (active backend in orange with hover tooltip "Not yet
+  initialized"), and two numbered steps each with an "Authenticate" button:
+  - ① "Create a TPM-backed key for this device" → calls `protector.provision()`
+  - ② "Seal the master secret with that key" → calls `pwgen` + `protector.wrap()`
+  After step ① a green checkmark appears and step ② becomes clickable. After step ②
+  completes, transitions to the full management screen with the store loaded in memory.
+- **Main screen sections** (separated by horizontal rules):
+  - Title + one-line description (with hover tooltip)
+  - Auth section showing the active backend (green, with threat-model tooltip) + inactivity
+    timeout countdown and adjustable slider
+  - KeePassXC path row (display path, Re-detect, Browse buttons)
+  - Autostart row (checkbox, live-queried)
+  - Status/error messages
+  - Entry list with Add / Modify / Remove / Close / Reload buttons
+- **Add main DB**: form (title, path, optional keyfile, password). Flow: resolve+validate
   keepassxc absolute path (once) → verify supplied creds actually open the DB → reject if
-  the same absolute path is already registered → ensure working dir + `store.kdbx` exist
-  (generate + seal master secret on first run) → write/update the entry (auto-marks itself
+  the same absolute path is already registered → write/update the entry (auto-marks itself
   active if it's the first entry ever) → ensure autostart registered. An empty password is
-  valid for keyfile-only DBs: verification then uses NO password component at all, matching
-  KeePassXC's own empty-password semantics (SHA-256("") as a key component would never
-  match). The typed password is revealed only while a hold-to-reveal button is pressed;
-  after the entry is added, its password is never displayed anywhere again.
+  valid for keyfile-only DBs. The typed password is revealed only while a hold-to-reveal
+  button is pressed; after the entry is added, its password is never displayed anywhere
+  again.
 - **List**: selectable list of managed main-DB entries (titles/paths only; no passwords
-  shown); shows which entry is active and a passive "currently open" marker
-  (reusing the switch flow's process-discovery call). **Add / Remove / Activate buttons
-  sit directly next to the list** and act on its current selection.
-- **Remove** one entry — if it was the active entry, clear `active_entry` too.
-- **Modify** one entry (title, paths, keyfile, password) in place, keeping its id and the
-  `active_entry` pointer. The stored password is NEVER displayed: the form's password field
-  starts empty and leaving it empty keeps the current password. As with Add, the resulting
-  credential combination is verified against the database before saving, and a path already
-  registered under a DIFFERENT entry is rejected.
-- **Set active** → triggers the Switch Active DB flow above.
-- **Reset all**: remove autostart + Protector key + wipe the working dir (`store.kdbx` +
-  blob); run this BEFORE uninstalling the binaries (else autostart + Protector key orphan).
-  An info window appears first, explaining that only KeeStart's locally stored secrets are
-  deleted — the main database files on disk always stay intact. KeeStart never deletes
-  anything it did not create itself; there is deliberately NO option to remove the main
-  database files.
-- Autostart toggle. Threat-model notice (residual risks from Protection Model section,
-  stated plainly, not buried).
+  shown); shows which entry is active and a passive "currently open" marker. **Add /
+  Modify / Remove / Close / Reload buttons sit directly next to the list** and act on its
+  current selection.
+- **Remove**: sets `confirm_remove_target` → inline orange warning with "Confirm remove" /
+  "Cancel" buttons. If confirmed, deletes the entry and clears `active_entry` if it was
+  active.
+- **Modify**: inline form (title, paths, keyfile, password). The stored password is NEVER
+  displayed: the form's password field starts empty and leaving it empty keeps the current
+  password. Credentials verified before saving. Path already registered under a different
+  entry is rejected.
+- **Set active / Reload**: triggers the Switch active DB flow (inline orange warning first
+  if KeePassXC is running). If already the active entry and open, the button reads "Reload".
+- **Close**: closes KeePassXC without reopening (reuses the same `SwitchPhase::Closing`
+  state machine).
+- **Reset all**: inline orange warning with "Reset all" / "Cancel" buttons. Removes
+  autostart + Protector key + wipes the working dir. After reset, returns to the
+  `Screen::Initialize` screen for fresh setup. Nothing created by KeeStart is kept.
+- Autostart toggle (live-queried, no cached state).
+- All interactive elements have hover tooltips explaining their function.
 
 ## Implementation phases
 Phase 0 – Workspace scaffolding
@@ -496,19 +513,20 @@ Phase 5 – `keestart-open` login launcher (one-shot, no resident process, no GU
     this binary never tries to close/replace a running instance (that's `keestart`-only).
 Phase 6 – GUI (`keestart`, egui/eframe) — **DONE**
   - Implemented in `keestart::app`/`keestart::protector` (egui 0.35/eframe 0.35, `rfd` for
-    native file pickers). Screens: first-launch TPM/SEP probe (refuses before any Add-DB UI
-    if `Protector::capability()` fails), Add (verifies creds actually open the main DB via
-    `kdbx::verify_main_db_credentials`, creates the working dir + master secret + store on
-    the very first entry), List (active indicator + passive "currently open" status via
-    `keepassxc::is_running`), Remove (clears `active_entry` if needed, confirm dialog),
-    Set-active (full Switch Active DB flow below, confirm dialog only when something is
-    actually running), Reset-all (confirm dialog; removes autostart + Protector key + wipes
-    the working dir), autostart toggle (live-queried), threat-model notice (collapsible).
+    native file pickers). Screens: `Fatal`, `Refused`, `Locked` (unlock with auth prompt),
+    `Initialize` (guided two-step first-run setup with numbered "Authenticate" buttons,
+    orange auth indicator with "not initialized" tooltip), `Main` (full management: title,
+    auth section with green indicator + timeout countdown, KeePassXC path, autostart,
+    inline confirmations for remove/switch/reset, Close/Reload buttons).
     `keepassxc::is_running`/`graceful_terminate` (the switch flow's prerequisites) live in
     `keestart-core::keepassxc`, using `sysinfo` for process discovery and native `WM_CLOSE`
     broadcast (Windows) / `SIGTERM` via `sysinfo::Process::kill_with` (Unix); never a
-    forceful kill on timeout (fails closed per the flow below). Manually verified: launches
-    without crashing against a clean `KEESTART_HOME`, lands on the first-run screen.
+    forceful kill on timeout (fails closed per the flow below). Switch/close uses a
+    frame-by-frame polling state machine (`SwitchPhase::Closing`) — no blocking threads or
+    `std::thread::sleep()`. All buttons have hover tooltips. Inactivity timeout with
+    countdown and adjustable slider. Reset returns to `Screen::Initialize`.
+    Manually verified: launches without crashing against a clean `KEESTART_HOME`, lands on
+    the Initialize screen.
 Phase 7 – Packaging & signing
   - Windows code-sign, macOS codesign+notarize (required for Secure Enclave), Linux
     tarball/AppImage. Ship both binaries; `cargo deny`/`audit` gate in CI.
@@ -526,10 +544,10 @@ Phase 7 – Packaging & signing
 - Process lifecycle: unit-test `--lock`'s no-op-when-not-running behavior; integration
   test for graceful-terminate-with-timeout-then-fail (there is deliberately no forceful
   kill path to test).
-- Manual E2E per OS: add a DB via GUI → log out/in → ONE auth prompt (Hello / Touch ID·
-  passcode / TPM2-PIN) as part of login → the DB opens. Set a different entry active while
-  the first is open → warning shown → old instance closes → new DB opens. Remove →
-  no longer opens at login. Reset → secret+key+autostart gone.
+- Manual E2E per OS: initialize store → add a DB via GUI → log out/in → ONE auth prompt
+  (Hello / Touch ID·passcode / TPM2-PIN) as part of login → the DB opens. Set a different
+  entry active while the first is open → warning shown → old instance closes → new DB
+  opens. Remove → no longer opens at login. Reset → returns to Initialize screen.
 
 ## Scope
 Included: two-binary workspace (`keestart` GUI + `keestart-open` launcher + `keestart-core`
@@ -539,7 +557,8 @@ single-invocation cold-start login-open; per-OS autostart; ONE mandatory hardwar
 Protector per OS (Windows Hello / macOS Touch ID·passcode / Linux TPM2-PIN) keyed by a fixed
 deterministic identifier, refusing setup when no TPM/SEP; NO config file (settings live inside
 `store.kdbx`); sealed-blob file (no keyring); validated absolute keepassxc path stored in
-the settings record; GUI including the attended switch-active-DB flow.
+the settings record; GUI including the attended switch-active-DB flow, Close button,
+guided initialization, inactivity timeout with adjustable countdown.
 Excluded (v1): simultaneous multiple main DBs open at once; native KeePassXC AutoOpen-group
 cascade (see "Why single-active-DB"); user-chosen store location / multiple stores;
 FIDO2/YubiKey & no-stored-secret modes; no-prompt or software-KDF fallback;
@@ -574,14 +593,6 @@ syncing; portable/USB mode.
    is configured — re-verify capability from a local/console session if debugging a
    surprising `Unavailable` result.)
 2. TPM DA-lockout behavior varies by vendor — narrowed to a concrete, controllable
-   surface: KeeStart's own provisioning sets the DA policy explicitly via
-   `TPM2_DictionaryAttackParameters` (three FIXED, non-exponential parameters: `maxTries`,
-   `recoveryTime`, `lockoutRecoveryTime` — same ones `tpm2-tools`' `tpm2_dictionarylockout`
-   and `tss-esapi` expose), rather than depending on vendor out-of-box defaults or building
-   our own escalating-backoff logic on top (deliberately skipped — see Protection model).
-   What remains genuinely open and hardware-dependent (needs the Phase 3 spike, can't be
-   resolved from docs): the DA counter is specified to be NV-backed and reboot-persistent
-   precisely to defeat power-cycle attacks, but fTPM/firmware-TPM implementations on some
    surface: KeeStart's own provisioning sets the DA policy explicitly via
    `TPM2_DictionaryAttackParameters` (three FIXED, non-exponential parameters: `maxTries`,
    `recoveryTime`, `lockoutRecoveryTime` — same ones `tpm2-tools`' `tpm2_dictionarylockout`

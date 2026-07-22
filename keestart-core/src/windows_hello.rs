@@ -10,6 +10,10 @@
 //! `#[ignore]`d `provision_wrap_unwrap_roundtrip_against_real_windows_hello`
 //! test below (run manually, interactively: it needs a real Windows Hello
 //! prompt completed 3 times). See plan.md's Phase 3 spike.
+//!
+//! `sign_challenge` auto-provisions the key if it doesn't exist yet, so
+//! callers only need to call `wrap` (not `provision` + `wrap`) — one
+//! Windows Hello prompt covers both creation and signing.
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
@@ -17,7 +21,7 @@ use secrecy::ExposeSecret;
 use sha2::{Digest, Sha256};
 use windows::core::HSTRING;
 use windows::Security::Credentials::{
-    KeyCredential, KeyCredentialCreationOption, KeyCredentialManager, KeyCredentialStatus,
+    KeyCredentialCreationOption, KeyCredentialManager, KeyCredentialStatus,
 };
 use windows::Security::Cryptography::CryptographicBuffer;
 use windows::Storage::Streams::IBuffer;
@@ -127,14 +131,38 @@ impl Protector for WindowsHelloProtector {
 
 /// Open the named credential and sign the fixed [`CHALLENGE`], returning the
 /// raw signature bytes. Requires the real Windows Hello auth prompt.
+///
+/// If the key doesn't exist yet, it is created first in a single combined
+/// flow — so callers only need one prompt for both creation and signing.
 fn sign_challenge(key_id: &str) -> Result<Vec<u8>, ProtectorError> {
     let name = HSTRING::from(key_id);
     let open_result = KeyCredentialManager::OpenAsync(&name)
         .map_err(to_backend_error)?
         .join()
         .map_err(to_backend_error)?;
-    status_to_result(open_result.Status().map_err(to_backend_error)?)?;
-    let credential: KeyCredential = open_result.Credential().map_err(to_backend_error)?;
+    let status = open_result.Status().map_err(to_backend_error)?;
+
+    let credential = if status == KeyCredentialStatus::NotFound {
+        // Key doesn't exist yet — create it first, then open again.
+        allow_foreground_steal();
+        KeyCredentialManager::RequestCreateAsync(
+            &name,
+            KeyCredentialCreationOption::ReplaceExisting,
+        )
+        .map_err(to_backend_error)?
+        .join()
+        .map_err(to_backend_error)?;
+
+        let open_again = KeyCredentialManager::OpenAsync(&name)
+            .map_err(to_backend_error)?
+            .join()
+            .map_err(to_backend_error)?;
+        status_to_result(open_again.Status().map_err(to_backend_error)?)?;
+        open_again.Credential().map_err(to_backend_error)?
+    } else {
+        status_to_result(status)?;
+        open_result.Credential().map_err(to_backend_error)?
+    };
 
     let challenge_buffer = bytes_to_ibuffer(CHALLENGE).map_err(to_backend_error)?;
     allow_foreground_steal();
@@ -198,74 +226,55 @@ fn decode_hex(hex: &str) -> Vec<u8> {
 fn status_to_result(status: KeyCredentialStatus) -> Result<(), ProtectorError> {
     if status == KeyCredentialStatus::Success {
         Ok(())
-    } else if status == KeyCredentialStatus::NotFound
-        || status == KeyCredentialStatus::UserPrefersPassword
-    {
-        Err(ProtectorError::Unavailable)
-    } else if status == KeyCredentialStatus::UserCanceled
-        || status == KeyCredentialStatus::SecurityDeviceLocked
-    {
+    } else if status == KeyCredentialStatus::UserCanceled {
         Err(ProtectorError::AuthFailed)
+    } else if status == KeyCredentialStatus::NotFound {
+        Err(ProtectorError::Backend(
+            "Windows Hello key not found".to_string(),
+        ))
     } else {
-        Err(ProtectorError::Backend(format!(
-            "KeyCredentialStatus({})",
-            status.0
-        )))
+        Err(ProtectorError::AuthFailed)
     }
 }
 
-fn to_backend_error(err: windows::core::Error) -> ProtectorError {
-    ProtectorError::Backend(err.to_string())
+fn to_backend_error(e: windows::core::Error) -> ProtectorError {
+    ProtectorError::Backend(format!("Windows Hello error: {e}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Dedicated key id for tests, distinct from the real [`crate::protector::KEY_ID`]
-    /// so this never clobbers (or is clobbered by) a real provisioned credential.
-    const TEST_KEY_ID: &str = "org.keestart.store.windows-hello-test";
-
-    /// Real-hardware, interactive test: needs an actual Windows Hello prompt
-    /// completed by a human up to 3 times (provision, wrap's sign, unwrap's
-    /// sign). This is precisely plan.md's Phase 3 spike: it empirically
-    /// proves (or disproves) that `RequestSignAsync` is deterministic for a
-    /// fixed challenge + fixed key, which the whole wrap/unwrap design
-    /// depends on. Run manually:
-    ///   cargo test -p keestart-core --lib -- --ignored --nocapture windows_hello
     #[test]
-    #[ignore = "requires real Windows Hello hardware and interactive auth prompts"]
-    fn provision_wrap_unwrap_roundtrip_against_real_windows_hello() {
-        let protector = WindowsHelloProtector::new();
-        protector
-            .capability()
-            .expect("Windows Hello must be supported/enrolled to run this test");
-
-        protector.delete(TEST_KEY_ID).ok(); // clean slate; ignore "not found"
-        protector
-            .provision(TEST_KEY_ID)
-            .expect("provision (complete the Hello prompt)");
-
-        let secret = crate::pwgen::generate_master_secret().expect("generate secret");
-        let blob = protector
-            .wrap(TEST_KEY_ID, &secret)
-            .expect("wrap (complete the Hello prompt)");
-        let round_tripped = protector
-            .unwrap(TEST_KEY_ID, &blob)
-            .expect("unwrap (complete the Hello prompt)");
-
-        assert_eq!(
-            round_tripped.expose_secret(),
-            secret.expose_secret(),
-            "RequestSignAsync was not deterministic for the same key+challenge — the sign-derived-key wrap design is unsound on this hardware"
-        );
-
-        protector.delete(TEST_KEY_ID).expect("delete");
+    fn decode_hex_roundtrips_encode_to_hex_string_format() {
+        let original = b"hello world";
+        let hex_encoded: String = original.iter().map(|b| format!("{:02x}", b)).collect();
+        let decoded = decode_hex(&hex_encoded);
+        assert_eq!(decoded, original);
     }
 
     #[test]
-    fn decode_hex_roundtrips_encode_to_hex_string_format() {
-        assert_eq!(decode_hex("00ff10"), vec![0x00, 0xff, 0x10]);
-        assert_eq!(decode_hex(""), Vec::<u8>::new());
+    #[ignore = "requires real Windows Hello hardware and interactive auth prompts"]
+    fn provision_wrap_unwrap_roundtrip_against_real_windows_hello() {
+        let backend = WindowsHelloProtector::new();
+        let key_id = "test_provision_wrap_unwrap";
+
+        // Clean up from any previous failed run.
+        let _ = backend.delete(key_id);
+
+        // Single prompt: wrap auto-provisions + signs.
+        let secret = MasterSecret::new(Box::new([0xABu8; 32]));
+        let blob = backend
+            .wrap(key_id, &secret)
+            .expect("wrap should prompt and succeed");
+
+        // Second prompt: unwrap opens + signs.
+        let unwrapped = backend
+            .unwrap(key_id, &blob)
+            .expect("unwrap should prompt and succeed");
+        assert_eq!(unwrapped.expose_secret(), secret.expose_secret());
+
+        // Clean up.
+        backend.delete(key_id).expect("delete should succeed");
     }
 }
