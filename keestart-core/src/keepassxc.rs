@@ -1,9 +1,10 @@
 //! Resolve, validate, and spawn `keepassxc`.
 //!
 //! The graceful-terminate primitive used only by the GUI's switch-active-DB
-//! flow (SIGTERM on Unix / `WM_CLOSE` on Windows) is added in a later phase
-//! and is feature-gated out of the `keestart-open` login launcher (see
-//! plan.md's Architecture section).
+//! flow (SIGTERM on Unix / `WM_CLOSE` on Windows) is in this module and
+//! structurally excluded from the `keestart --open` login path (see plan.md's
+//! Architecture section — the single-binary design means `--open` simply
+//! never calls these functions).
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -13,12 +14,14 @@ use std::time::Duration;
 
 use crate::secret::{ExposeSecret, SecretString};
 
+/// The keepassxc binary name, platform-dependent.
 #[cfg(target_os = "windows")]
 const BINARY_NAME: &str = "keepassxc.exe";
 #[cfg(not(target_os = "windows"))]
 const BINARY_NAME: &str = "keepassxc";
 
-/// Errors from resolving the `keepassxc` binary.
+/// Errors from resolving the `keepassxc` binary, spawning it, or communicating
+/// with it.
 #[derive(Debug, thiserror::Error)]
 pub enum KeepassxcError {
     /// No `keepassxc` binary was found on `PATH`, in known install
@@ -56,14 +59,22 @@ pub fn resolve_path(override_path: Option<&Path>) -> Result<PathBuf, KeepassxcEr
     )
 }
 
+/// Core resolution logic, parameterized for testability.
+///
+/// Resolution order:
+/// 1. `override_path` (user-confirmed, e.g. browsed or previously persisted)
+/// 2. `PATH` environment variable
+/// 3. `known_locations` (per-OS hardcoded install paths)
 fn resolve_path_with(
     override_path: Option<&Path>,
     path_env: Option<OsString>,
     known_locations: Vec<PathBuf>,
 ) -> Result<PathBuf, KeepassxcError> {
+    // Check override path first (user-confirmed or persisted).
     if let Some(path) = override_path {
         return validate(path);
     }
+    // Search each directory on PATH for the keepassxc binary.
     if let Some(path_env) = path_env {
         if let Some(found) = std::env::split_paths(&path_env)
             .map(|dir| dir.join(BINARY_NAME))
@@ -72,6 +83,7 @@ fn resolve_path_with(
             return validate(&found);
         }
     }
+    // Fall back to known install locations (per-OS).
     for candidate in known_locations {
         if candidate.is_file() {
             return validate(&candidate);
@@ -80,6 +92,7 @@ fn resolve_path_with(
     Err(KeepassxcError::NotFound)
 }
 
+/// Known install locations for Windows (Program Files).
 #[cfg(target_os = "windows")]
 fn known_install_locations() -> Vec<PathBuf> {
     ["ProgramFiles", "ProgramFiles(x86)"]
@@ -89,6 +102,7 @@ fn known_install_locations() -> Vec<PathBuf> {
         .collect()
 }
 
+/// Known install location for macOS (/Applications).
 #[cfg(target_os = "macos")]
 fn known_install_locations() -> Vec<PathBuf> {
     vec![PathBuf::from(
@@ -96,6 +110,7 @@ fn known_install_locations() -> Vec<PathBuf> {
     )]
 }
 
+/// Known install locations for Linux (usr/bin, flatpak, snap).
 #[cfg(all(unix, not(target_os = "macos")))]
 fn known_install_locations() -> Vec<PathBuf> {
     vec![
@@ -106,6 +121,8 @@ fn known_install_locations() -> Vec<PathBuf> {
     ]
 }
 
+/// Validate that a candidate path points to an existing file and return
+/// its canonicalized absolute form.
 fn validate(path: &Path) -> Result<PathBuf, KeepassxcError> {
     let absolute = path.canonicalize()?;
     if absolute.is_file() {
@@ -133,12 +150,16 @@ pub fn spawn(
     password: &SecretString,
 ) -> Result<Child, KeepassxcError> {
     let mut command = Command::new(keepassxc_path);
+    // --pw-stdin: read the password from stdin (never from argv).
     command.arg("--pw-stdin");
+    // --keyfile: optional, only added if a keyfile path was provided.
     if let Some(keyfile) = keyfile_path {
         command.arg("--keyfile").arg(keyfile);
     }
+    // Positional: the main database file to open.
     command.arg(main_db_path).stdin(Stdio::piped());
 
+    // Spawn the child process with a piped stdin.
     let mut child = command.spawn()?;
     // Guaranteed Some: we set `Stdio::piped()` immediately above.
     let mut stdin = child
@@ -146,6 +167,8 @@ pub fn spawn(
         .take()
         .expect("stdin is Some because Stdio::piped() was set");
 
+    // Write the password as a single line to the child's stdin.
+    // On Windows, convert to the system ANSI codepage first.
     #[cfg(windows)]
     {
         let ansi_pw = to_ansi(password.expose_secret());
@@ -157,6 +180,7 @@ pub fn spawn(
         writeln!(stdin, "{}", password.expose_secret())?;
     }
 
+    // Close stdin so KeePassXC knows there's no more input.
     drop(stdin);
     Ok(child)
 }
@@ -200,6 +224,7 @@ pub fn lock_with_timeout(keepassxc_path: &Path, timeout: Duration) -> Result<(),
         .stdin(Stdio::null())
         .spawn()?;
 
+    // Poll the child process until it exits or the deadline expires.
     let deadline = std::time::Instant::now() + timeout;
     loop {
         match child.try_wait() {
@@ -235,7 +260,7 @@ pub use sysinfo::Pid;
 ///
 /// Used by the GUI's switch-active-DB flow and by its passive "currently
 /// open: <title>" status indicator (see plan.md). Never used by
-/// `keestart-open`, which never needs to discover or touch other processes.
+/// `keestart --open`, which never needs to discover or touch other processes.
 #[must_use]
 pub fn is_running(keepassxc_path: &Path) -> Option<Pid> {
     let mut system = sysinfo::System::new_all();
@@ -264,10 +289,12 @@ pub fn is_running_by_pid(pid: Pid) -> bool {
 /// that refer to the same file: on Windows, `Path::canonicalize` prepends
 /// the `\\?\` extended-length prefix, but process-inspection APIs (as
 /// exposed by `sysinfo`) report the plain DOS path, and Windows paths are
-/// case-insensitive.
+/// case-insensitive. On macOS, `/private` is a symlink prefix that may or
+/// may not be resolved.
 fn same_executable(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
+        // Strip the \\?\ prefix and compare case-insensitively.
         fn normalize(path: &Path) -> String {
             let raw = path.to_string_lossy();
             let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
@@ -277,10 +304,7 @@ fn same_executable(a: &Path, b: &Path) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        // macOS uses `/private` as a symlink prefix (e.g. `/tmp` → `/private/tmp`,
-        // `/var` → `/private/var`).  sysinfo's `Process::exe()` may report the
-        // path with or without the `/private` prefix, while `Path::canonicalize`
-        // always resolves it.  Strip `/private` from both paths before comparing.
+        // Strip /private prefix from both paths before comparing.
         fn normalize(path: &Path) -> &Path {
             let s = path.as_os_str().as_encoded_bytes();
             if s.starts_with(b"/private/") {
@@ -291,6 +315,7 @@ fn same_executable(a: &Path, b: &Path) -> bool {
         }
         normalize(a) == normalize(b)
     }
+    // On Linux, paths are case-sensitive and no normalizing needed.
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         a == b
@@ -306,8 +331,10 @@ fn same_executable(a: &Path, b: &Path) -> bool {
 /// benefit (see plan.md's Switch active DB flow: fail closed, not forceful).
 #[must_use]
 pub fn graceful_terminate(pid: Pid, timeout: std::time::Duration) -> bool {
+    // Send the graceful close signal (fire-and-forget).
     request_graceful_close(pid);
 
+    // Poll for process exit until the deadline.
     let deadline = std::time::Instant::now() + timeout;
     let mut system = sysinfo::System::new_all();
     loop {
@@ -329,17 +356,23 @@ pub fn request_close(pid: Pid) {
     request_graceful_close(pid);
 }
 
+/// Per-OS graceful close implementation (Unix: SIGTERM).
 #[cfg(unix)]
 fn request_graceful_close(pid: Pid) {
     let mut system = sysinfo::System::new_all();
     system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
     if let Some(process) = system.process(pid) {
+        // SIGTERM is caught by KeePassXC's own signal handler which
+        // triggers a graceful Qt quit (confirmed in source).
         process.kill_with(sysinfo::Signal::Term);
     }
 }
 
 /// Windows graceful-close primitive: posts `WM_CLOSE` to every top-level
-/// window owned by `pid`'s process. Isolated FFI/`unsafe`, justified below.
+/// window owned by `pid`'s process.
+///
+/// The FFI here is isolated to this function with safety justifications on
+/// every `unsafe` block. `TerminateProcess` is deliberately never used.
 #[cfg(windows)]
 #[allow(
     unsafe_code,
@@ -351,10 +384,13 @@ fn request_graceful_close(pid: Pid) {
         EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
     };
 
+    // State passed to the EnumWindows callback via LPARAM.
     struct SearchState {
         target_pid: u32,
     }
 
+    /// Callback invoked by EnumWindows for each top-level window.
+    /// Posts WM_CLOSE to any window whose PID matches the target.
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
         // SAFETY: `lparam` was set by `EnumWindows` below to a valid,
         // still-alive `*const SearchState` for the duration of this call.
@@ -379,14 +415,20 @@ fn request_graceful_close(pid: Pid) {
     let _ = unsafe { EnumWindows(Some(enum_proc), LPARAM(std::ptr::addr_of!(state) as isize)) };
 }
 
+/// Convert a UTF-8 string to the system ANSI codepage (Windows only).
+///
+/// KeePassXC's CLI expects passwords on stdin in the system's ANSI
+/// encoding, not UTF-8. This is needed only on Windows.
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn to_ansi(s: &str) -> Vec<u8> {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Globalization::{WideCharToMultiByte, CP_ACP};
 
+    // Convert the string to wide characters first.
     let wide: Vec<u16> = std::ffi::OsStr::new(s).encode_wide().collect();
-    let mut buf = vec![0u8; wide.len() * 2]; // Sufficient for CP_ACP
+    // Buffer large enough for CP_ACP (max 2 bytes per wide char).
+    let mut buf = vec![0u8; wide.len() * 2];
     let len = unsafe { WideCharToMultiByte(CP_ACP, 0, &wide, Some(&mut buf), None, None) };
     buf[..len as usize].to_vec()
 }
@@ -396,6 +438,7 @@ mod tests {
     use super::*;
     use std::fs;
 
+    /// Create a dummy executable file at `path` for testing.
     fn touch_executable(path: &Path) {
         fs::write(path, b"#!/bin/sh\n").expect("write fake binary");
         #[cfg(unix)]

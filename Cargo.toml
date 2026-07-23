@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["keestart-core", "keestart-open", "keestart"]
+members = ["keestart-core", "keestart"]
 
 [workspace.package]
 version = "0.1.0"

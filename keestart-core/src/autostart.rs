@@ -93,7 +93,7 @@ mod platform {
     use super::AutostartError;
     use std::path::{Path, PathBuf};
 
-    const LABEL: &str = "org.keestart.keestart-open";
+    const LABEL: &str = "org.keestart.keestart";
 
     fn plist_path() -> Result<PathBuf, AutostartError> {
         let dirs = directories::BaseDirs::new().ok_or(AutostartError::Unresolvable)?;
@@ -119,6 +119,7 @@ mod platform {
     <key>ProgramArguments</key>\n\
     <array>\n\
         <string>{}</string>\n\
+        <string>--open</string>\n\
     </array>\n\
     <key>RunAtLoad</key>\n\
     <true/>\n\

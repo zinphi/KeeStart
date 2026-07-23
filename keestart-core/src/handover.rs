@@ -1,6 +1,6 @@
 //! The one-shot "handover" login logic: unwrap the sealed secret, open the
 //! private store, resolve the active entry, and spawn exactly ONE
-//! `keepassxc` process. Shared by `keestart-open` and the GUI's initial
+//! `keepassxc` process. Shared by `keestart --open` and the GUI's initial
 //! "Open now" — the GUI's attended Switch Active DB flow layers on top of
 //! this rather than living inside it (see plan.md).
 
@@ -15,7 +15,7 @@ use crate::workdir::{Workdir, WorkdirError};
 /// Errors from the one-shot handover flow. Every variant is a legitimate,
 /// expected "nothing to do" or "fail closed" outcome at login — the login
 /// path logs these (redacted) and exits quietly rather than retrying or
-/// taking any forceful action (see plan.md's `keestart-open` dataflow).
+/// taking any forceful action (see plan.md's `keestart --open` dataflow).
 #[derive(Debug, thiserror::Error)]
 pub enum HandoverError {
     /// The working directory or sealed blob could not be read.
@@ -53,23 +53,37 @@ pub fn open_active_entry(
     protector: &impl Protector,
     workdir: &Workdir,
 ) -> Result<(), HandoverError> {
+    // Step 1: Read the sealed blob from disk and parse its wire format.
     let sealed = SealedBlob::from_bytes(&workdir.read_sealed_blob()?)?;
+
+    // Step 2: Unwrap the master secret via the hardware auth prompt.
+    // This is the one and only auth prompt the user sees at login.
     let master_secret = protector.unwrap(KEY_ID, &sealed)?;
+
+    // Step 3: Convert the 256-bit master secret to a KDBX password (lowercase hex).
     let store_password = master_secret_to_password(&master_secret);
 
+    // Step 4: Open the private store.kdbx in-process using the keepass crate.
     let mut file = File::open(workdir.store_path()).map_err(WorkdirError::from)?;
     let store = Store::open(&mut file, &store_password)?;
 
+    // Step 5: Resolve the active entry from the store's settings record.
     let active_id = store.active_entry().ok_or(HandoverError::NoActiveEntry)?;
     let entry = store
         .entries()
         .find(|entry| entry.id == active_id)
         .ok_or(HandoverError::NoActiveEntry)?;
+
+    // Step 6: Read the validated keepassxc absolute path from the settings record.
     let keepassxc_path = store
         .keepassxc_path()
         .ok_or(HandoverError::NoKeepassxcPath)?;
+
+    // Step 7: Read the entry's password from the store.
     let password = store.entry_password(active_id)?;
 
+    // Step 8: Spawn exactly ONE keepassxc process with --pw-stdin and optional --keyfile.
+    // The password is piped via stdin, NEVER as a command-line argument.
     keepassxc::spawn(
         &keepassxc_path,
         &entry.main_db_path,
@@ -130,6 +144,10 @@ mod tests {
         }
     }
 
+    /// Create a temporary working directory with a store containing one entry.
+    /// `active_entry` controls whether the entry is marked active.
+    /// `with_keepassxc_path` controls whether a keepassxc path is stored.
+    /// `fake_keepassxc` is the path to a fake keepassxc script.
     fn setup_workdir_with_store(
         tmp: &Path,
         active_entry: bool,
@@ -167,6 +185,7 @@ mod tests {
         (workdir, secret_bytes)
     }
 
+    /// Write a fake keepassxc script that reads one line from stdin and exits.
     fn write_fake_keepassxc(dir: &Path) -> PathBuf {
         #[cfg(unix)]
         {
@@ -261,7 +280,7 @@ mod tests {
     }
 
     /// Real-hardware, interactive end-to-end test of the EXACT code path
-    /// `keestart-open`'s real `main()` runs: unwrap the sealed blob (real
+    /// `keestart --open`'s real `main()` runs: unwrap the sealed blob (real
     /// Windows Hello) → open the private store → resolve the active entry →
     /// spawn `keepassxc` (a fake script standing in for the real binary,
     /// since no real KeePassXC install is required to verify this chain).

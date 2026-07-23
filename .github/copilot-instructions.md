@@ -9,25 +9,27 @@ changes and keep it in sync.
 
 ## What this project is
 - Cross-platform (Windows, Linux, macOS) Rust tool.
-- Ships as **two binaries + one library** (Cargo workspace):
+- Ships as **one binary + one library** (Cargo workspace):
   - `keestart-core` (lib) — kdbx, protector, pwgen, secret, workdir, keepassxc, autostart,
     handover.
-  - `keestart-open` (bin) — the **login launcher**. GUI-less, minimal deps. Runs once at
-    login and exits. This is the security-critical, frequently-run path.
-  - `keestart` (bin) — the GUI/management app (egui/eframe). The only binary that writes
-    the store.
+  - `keestart` (bin) — the combined GUI/management app AND login launcher (egui/eframe).
+    Runs in two modes:
+    * **Normal mode** (no args): the GUI/management app. The only mode that writes the store.
+    * **`--open` mode**: the login launcher. GUI-less, minimal deps. Runs once at login
+      and exits. This is the security-critical, frequently-run path. Replaces the former
+      `keestart-open` binary.
 
 ## Core dataflow (must stay linear & one-directional)
-`autostart → keestart-open (no args) → load working dir (sealed blob + store.kdbx) →
+`autostart → keestart --open (no other args) → load working dir (sealed blob + store.kdbx) →
 [Protector auth prompt] → unwrap secret → open store.kdbx in-process (keepass) → read the
 trusted keepassxc path + the active-entry UUID from the settings record →
 resolve that entry's main-DB/keyfile paths → spawn ONE
 <keepassxc-abs> --pw-stdin [--keyfile <kf>] <maindb> and pipe its password → zeroize → exit`
 
-Only ONE main DB is ever opened by `keestart-open` — there is no cascade, no loop, no
+Only ONE main DB is ever opened by `keestart --open` — there is no cascade, no loop, no
 multi-invocation. Switching which DB is active is a separate, GUI-only, attended flow (see
 plan.md's "Switch active DB flow") that locks + gracefully terminates any running
-`keepassxc` before relaunching with the newly active entry; `keestart-open` never does this.
+`keepassxc` before relaunching with the newly active entry; `keestart --open` never does this.
 
 No sockets, no network, no telemetry, no plugin/dynamic loading beyond the one `keepassxc`
 child process spawn.
@@ -47,7 +49,7 @@ so it only ever exists on the one machine that created it; assumes a genuinely l
 non-shared working directory — an NFS-mounted/roaming `$HOME` is unsupported/undefined).
 Autostart status is queried live from the OS, not
 stored. The user never chooses the store's path. Only `keestart` (GUI) writes the working
-dir; `keestart-open` only reads it. Perms: dir 0700, files 0600 (Unix) / restrictive
+dir; `keestart --open` only reads it. Perms: dir 0700, files 0600 (Unix) / restrictive
 per-user ACL (Windows, but confirm default `%LOCALAPPDATA%` perms aren't already sufficient
 before adding custom ACL code).
 
@@ -61,7 +63,8 @@ before adding custom ACL code).
   spawn with `--pw-stdin`/optional `--keyfile`). This module also owns `--lock` invocation
   and the per-OS graceful-terminate primitive (SIGTERM on Unix — confirmed caught by
   KeePassXC's own signal handler; `WM_CLOSE` on Windows), used only by the GUI's switch
-  flow and feature-gated out of `keestart-open`.
+  flow — in the current single-binary design, the `--open` mode simply never calls those
+  code paths (they are regular functions in `app.rs`, not behind Cargo features).
 - KeePassXC's single-instance IPC only forwards file names to an already-running instance,
   never credentials (confirmed in KeePassXC's own source) — this is *why* switching the
   active DB requires terminating the running process first rather than trying to "add" a
@@ -70,11 +73,8 @@ before adding custom ACL code).
 - The switch flow fails closed on a slow/unresponsive `keepassxc` (bounded timeout, then a
   clear error) — it must NEVER escalate to a forceful kill as a fallback. This is
   deliberate: fewer code paths, no data-loss risk from a forced kill.
-- `keestart-open` fails quietly at login but LOGs (redacted); the GUI shows last-run status.
+- `keestart --open` fails quietly at login but LOGs (redacted); the GUI shows last-run status.
 - `store.kdbx` KDF cost can be LOW (the master secret is full-entropy), keeping login fast.
-- Keep the login path minimal: KDBX-write, autostart-register, and process-discovery/
-  graceful-terminate primitives live behind Cargo features used only by the `keestart` GUI
-  binary.
 
 ## Security rules (non-negotiable)
 - **Secrets via stdin only** to keepassxc — NEVER as command-line args (argv is world-visible).
@@ -89,9 +89,14 @@ before adding custom ACL code).
   store's settings record (tamper-evident), not a plaintext config. Never rely on `PATH`.
   If that path goes stale later, offer an explicit re-detect GUI action rather than failing
   silently at login.
-- `keestart-open` only **reads** the working dir (sealed blob + `store.kdbx`); both are
+- `keestart --open` only **reads** the working dir (sealed blob + `store.kdbx`); both are
   tamper-evident. Still validate entry-provided paths and fail closed.
 - Verify the user-supplied main-DB credentials actually open the main DB before storing.
+- macOS: if the process is running from a bare (unsigned/session-only) binary but a signed
+  `.app` bundle exists in the same directory, `main.rs`'s `reroute_to_signed_app_if_available`
+  automatically execs the `.app` binary instead so the user always gets persistent SEP key
+  storage. For `--open` mode (login), the autostart LaunchAgent is set to point directly at
+  the `.app` bundle binary by `setup.sh`/`post_build.rs`.
 - Accept the documented residual risk that the Protector key id is not app-bound (any
   process running as the same OS user could request the same auth prompt) — do not attempt
   a bespoke per-OS mitigation for this; state it in the GUI's threat-model notice instead.
@@ -136,7 +141,7 @@ before adding custom ACL code).
   config/workdir perms. Protector round-trips are manual/hardware-gated (`#[ignore]`).
 - **Dependencies:** minimal, well-maintained, pinned; prefer std; justify any new crate; use
   `cargo add` (don't hand-edit versions blindly); keep transitive trees small (especially for
-  `keestart-open`). CI runs `cargo audit` + `cargo deny`.
+  the `keestart` binary's `--open` path). CI runs `cargo audit` + `cargo deny`.
 
 ## AI development workflow rules
 - **Read `plan.md` first**, follow its architecture/security decisions, and keep it in sync. Do

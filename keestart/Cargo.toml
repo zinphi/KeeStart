@@ -18,3 +18,9 @@ keestart-core = { path = "../keestart-core" }
 rfd = "0.17.2"
 uuid = "1.24.0"
 zeroize = "1.9.0"
+
+[package.metadata.bundle]
+name = "keestart"
+identifier = "org.keestart.keestart"
+icon = []
+osx_bundle_skip_dmg = true

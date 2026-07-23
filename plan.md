@@ -1,7 +1,7 @@
 # Plan: KeeStart — cross-platform KeePassXC auto-open setup tool
 
-> Name: **KeeStart** (workspace `keestart`). Binaries: `keestart` (GUI/management) and
-> `keestart-open` (minimal, GUI-less login launcher). Shared lib `keestart-core`.
+> Name: **KeeStart** (workspace `keestart`). Single binary: `keestart` (GUI/management AND
+> login launcher via `--open` flag). Shared lib `keestart-core`.
 
 ## TL;DR
 A Rust tool (Windows/Linux/macOS) that manages a small set of KeePassXC main-DB
@@ -9,9 +9,9 @@ credentials in its own **private, tool-managed KDBX store** (never opened by rea
 KeePassXC — self-consumed only), protected by a CSPRNG master secret that is wrapped by a
 **mandatory hardware-throttled key** (Windows Hello / macOS Touch ID·passcode / Linux
 TPM2-PIN). The user can register several main DBs, but **exactly one is "active" at a
-time** — this is the one `keestart-open` opens at login. Switching which DB
+time** — this is the one `keestart --open` opens at login. Switching which DB
 is active is a manual, attended action in the `keestart` GUI, never part of the login
-path. At login, `keestart-open` runs once: auth prompt → unwrap secret → open the private
+path. At login, `keestart --open` runs once: auth prompt → unwrap secret → open the private
 store in-process → resolve the active entry → spawn a single
 `keepassxc --pw-stdin [--keyfile <kf>] <maindb>` → zeroize → exit. No cascade, no
 multi-invocation, no container tab, no IPC, no network.
@@ -52,7 +52,7 @@ by moving to a single-active-DB model instead:
    breaking the browser extension and similar integrations — the actual "comfort" problem
    that triggered this reconsideration.
 
-Single-active-DB avoids all four problems simultaneously: `keestart-open` only ever does
+Single-active-DB avoids all four problems simultaneously: `keestart --open` only ever does
 ONE cold-start invocation of ONE database, so single-instance forwarding, global-keyfile
 conflicts, and container tabs are all structurally impossible, and the one database the
 user actually works in is the one that's open and focused.
@@ -80,15 +80,15 @@ user actually works in is the one that's open and focused.
   consistent with syncing being out of scope — and the Protector-wrapped secret is
   device-bound anyway, so it wouldn't unwrap on a second machine even if the file were
   shared.)
-- Login-open: **one-shot, single-DB cold start** — `keestart-open` resolves the active
+- Login-open: **one-shot, single-DB cold start** — `keestart --open` resolves the active
   entry and spawns exactly one
   `keepassxc --pw-stdin [--keyfile <kf>] <maindb>`, then exits. No loop, no aggregation,
   no partial-failure handling (only one DB is ever involved).
 - Switching the active DB is a **GUI-only, attended action** (see "Switch active DB
-  flow" below) — never triggered by `keestart-open`.
+  flow" below) — never triggered by `keestart --open`.
 - Interface: **egui/eframe** (final — no alternative framework under consideration).
-  Two binaries: `keestart` (GUI/management, writes the store) and `keestart-open` (tiny
-  login launcher, no GUI, read-only). Shared `keestart-core` lib.
+  Single binary: `keestart` (GUI/management, writes the store) with a `--open` flag for
+  the login launcher mode (GUI-less, read-only). Shared `keestart-core` lib.
 - Working directory: tool-owned, standard per-OS **non-roaming** data dir (Windows
   `%LOCALAPPDATA%\KeeStart`, macOS `~/Library/Application Support/KeeStart`, Linux
   `~/.local/share/keestart`; resolved via the `directories` crate; `KEESTART_HOME`
@@ -176,8 +176,8 @@ Anti-hammering mechanics, made explicit (don't take this on faith — verify in 
   throttling. **Explicit Phase 3 spike task**: trigger a lockout on real hardware, reboot,
   and confirm the TPM still refuses auth until `recoveryTime`/`lockoutRecoveryTime` has
   actually elapsed — don't assume spec compliance without checking on the target chip(s).
-- Windows Hello / macOS Secure Enclave anti-hammering is entirely owned by the OS vendor's
-  own NGC/SEP stack — KeeStart has no equivalent `TPM2_DictionaryAttackParameters`-style
+- **Windows Hello / macOS Secure Enclave anti-hammering is entirely owned by the OS vendor's
+  own NGC/SEP stack** — KeeStart has no equivalent `TPM2_DictionaryAttackParameters`-style
   call to configure it directly. This is a deliberate, documented trust delegation: we
   rely on Microsoft's/Apple's own implementation being reboot-persistent and
   hammer-resistant, the same guarantee that protects the OS login itself.
@@ -226,13 +226,20 @@ Per-OS realization (`Protector` trait, one backend each):
   now empirically confirmed (see "Open questions & key risks" #1 below and the
   `#[ignore]`d hardware-gated tests in `windows_hello.rs`/`handover.rs`).
 - macOS: **Secure Enclave** key with `SecAccessControl` (`.userPresence` /
-  `.biometryCurrentSet` / device passcode) — Touch ID or device passcode, SEP-throttled.
-  (A custom app PIN is NOT used: SEP only anti-hammers the system passcode/biometric.)
+  `.biometryCurrentSet` / device passcode) — **DONE** (`keestart-core::mac_secure_enclave`).
+  Touch ID or device passcode, SEP-throttled. Uses ECIES encryption (public key encrypts,
+  private key decrypts with Touch ID/passcode gate). Supports both persistent
+  (DataProtectionKeychain, requires codesigning) and in-memory (session-only, no
+  entitlements needed) modes. `is_persistent()` reports which mode is active.
+  On macOS, if the process is running from a bare (unsigned/session-only) binary but a
+  signed `.app` bundle exists in the same directory, `main.rs`'s
+  `reroute_to_signed_app_if_available` automatically execs the `.app` binary instead.
 - Linux: **TPM2 seal + auth-value PIN** (`tss-esapi`), relying on TPM DA lockout — this is
   the tool's own short PIN (like `systemd-cryptenroll --tpm2-with-pin`). KeeStart sets the
   DA policy explicitly at provision time (`maxTries`/`recoveryTime`/`lockoutRecoveryTime`
   via `TPM2_DictionaryAttackParameters`) rather than relying on vendor defaults — fixed
-  values, no home-grown exponential escalation (see above).
+  values, no home-grown exponential escalation (see above). **NOT YET IMPLEMENTED** —
+  Linux currently uses a `NoProtectorAvailable` stub that always fails closed.
 
 HARD REQUIREMENT: a usable TPM 2.0 / Secure Enclave is REQUIRED. If none is present (old
 desktop, VM without vTPM, etc.) the tool REFUSES to enable auto-open (no software-KDF short
@@ -246,7 +253,7 @@ reset / new machine invalidates the sealed secret (device-bound); the user just 
 setup — main DBs are unaffected.
 
 Residual risk 1 (document honestly): auth protects the store's secret at unwrap time. Once
-`keestart-open` opens the active main DB, it lives in KeePassXC's memory for the session,
+`keestart --open` opens the active main DB, it lives in KeePassXC's memory for the session,
 governed by KeePassXC's own auto-lock + Quick Unlock — the tool can't protect it post-open.
 
 Residual risk 2 (confused deputy — accept, do not attempt to solve in code): the Protector
@@ -261,35 +268,37 @@ auth protects against offline/physical/other-account attackers, not against loca
 execution as the same user.
 
 ## Architecture
-TWO binaries + one shared lib (Cargo workspace) — keeps the frequently-run login path tiny:
+ONE binary + one shared lib (Cargo workspace) — the former `keestart-open` binary was
+merged into `keestart --open`:
 - `keestart-core` (lib): kdbx (store + settings record), protector, pwgen, secret, workdir,
   keepassxc (resolve/validate/spawn + `--lock` + graceful-terminate primitives), autostart,
   handover.
-- `keestart-open` (bin, the LOGIN LAUNCHER — no GUI, minimal deps): invoked by autostart as
-  `keestart-open` (NO arguments). One-shot dataflow:
-  read the sealed blob → Protector.unwrap() via the deterministic key (auth prompt) →
-  open `store.kdbx` in-process (`keepass`) → read the TRUSTED keepassxc absolute path and
-  the active-entry UUID from the settings record → resolve that entry's
-  absolute main-DB/keyfile paths → spawn ONE `<keepassxc-abs> --pw-stdin [--keyfile <kf>]
-  <maindb>`, write the password to child stdin → zeroize → exit. Passwords via stdin
-  ONLY, never argv. If no active entry is configured, or an instance is
-  already unexpectedly running, log (redacted) and exit quietly — no retry, no forceful
-  action from the login path (fail before fallback).
-- `keestart` (bin, GUI/management — links egui): add/list/remove/modify main-DB entries,
-  set the active entry (triggers the Switch active DB flow below), Close KeePassXC,
-  autostart toggle, reset-all. Only THIS binary WRITES the working dir.
+- `keestart` (bin, the combined GUI/management app AND login launcher — links egui):
+  - **Normal mode** (no args): add/list/remove/modify main-DB entries, set the active entry
+    (triggers the Switch active DB flow below), Close KeePassXC, autostart toggle, reset-all.
+    Only THIS mode WRITES the working dir.
+  - **`--open` mode** (the login launcher — GUI-less, minimal deps): invoked by autostart as
+    `keestart --open` (NO other arguments). One-shot dataflow:
+    read the sealed blob → Protector.unwrap() via the deterministic key (auth prompt) →
+    open `store.kdbx` in-process (`keepass`) → read the TRUSTED keepassxc absolute path and
+    the active-entry UUID from the settings record → resolve that entry's
+    absolute main-DB/keyfile paths → spawn ONE `<keepassxc-abs> --pw-stdin [--keyfile <kf>]
+    <maindb>`, write the password to child stdin → zeroize → exit. Passwords via stdin
+    ONLY, never argv. If no active entry is configured, or an instance is
+    already unexpectedly running, log (redacted) and exit quietly — no retry, no forceful
+    action from the login path (fail before fallback).
 
 Screens (state machine in `Screen` enum):
 - `Screen::Fatal` — unrecoverable error (workdir resolution failure, etc.)
 - `Screen::Refused` — no hardware-backed auth available (TPM/SEP absent)
 - `Screen::Locked` — store exists, needs unlock (calls `protector.unwrap`)
 - `Screen::Initialize` — guided first-run setup with two-step init (① provision TPM key,
-  ② seal master secret). Each step is a separate "Authenticate" button with its own
-  tooltip. After completion, store is in memory and transitions to `Screen::Main`.
+   ② seal master secret). Each step is a separate "Authenticate" button with its own
+   tooltip. After completion, store is in memory and transitions to `Screen::Main`.
 - `Screen::Main(Box<MainScreen>)` — the management screen
 
 Dataflow is linear and one-directional (no IPC, no sockets, no network, no plugins):
-autostart → keestart-open → [Protector auth] → keepass read → spawn keepassxc → exit.
+autostart → keestart --open → [Protector auth] → keepass read → spawn keepassxc → exit.
 
 Modules (all in `keestart-core` unless noted):
 - `kdbx` — create/open `store.kdbx` (KDBX4 + Argon2id, modest KDF cost), a **flat list** of
@@ -309,7 +318,7 @@ Modules (all in `keestart-core` unless noted):
   Windows — confirm default `%LOCALAPPDATA%` NTFS perms aren't already sufficient before
   adding custom ACL code), expose the two fixed paths (`store.kdbx`, sealed blob), and
   read/write the sealed blob (safe: TPM/SEP-wrapped; no `keyring`). GUI writes;
-  `keestart-open` only reads. (GUI-vs-login-launcher concurrent access to `store.kdbx` is
+  `keestart --open` only reads. (GUI-vs-login-launcher concurrent access to `store.kdbx` is
   accepted as a low-probability race — writes only happen on rare, explicit user actions,
   not worth an advisory file lock.)
 - `protector` — ONE backend per OS {WindowsHello, MacSecureEnclave, TpmPin}: `provision`
@@ -321,28 +330,35 @@ Modules (all in `keestart-core` unless noted):
   TpmPin's `provision` also sets the TPM lockout-hierarchy auth to a random, immediately
   discarded value (never retained) so DA lockout can only ever be cleared by waiting out
   `recoveryTime` — not by KeeStart, an admin, or anyone else (see Protection model).
+  Also provides `is_persistent()` (whether the key survives process restarts) and
+  `ensure_persistence_known()` (probe early to determine persistence before any real
+  key operations). macOS overrides this to try a DataProtectionKeychain probe key.
 - `pwgen` — CSPRNG (OsRng) 256-bit master secret for `store.kdbx`.
 - (No `config` module/file.) Settings live in `store.kdbx` (via `kdbx`); autostart status
   is queried live from the OS (via `autostart`).
-- `autostart` — per-OS login-item register/deregister (cfg(target_os)).
+- `autostart` — per-OS login-item register/deregister (cfg(target_os)). **DONE**:
+  Windows Run key, Linux .desktop, macOS LaunchAgent (with `--open` flag).
 - `secret` — `secrecy`/`zeroize` wrappers; redacted logging.
 - `keepassxc` — resolve+validate the keepassxc absolute path (PATH + known dirs + override)
   and spawn it (`--pw-stdin`, optional `--keyfile`), piping the password via stdin ONLY;
-  also owns `--lock` invocation and the per-OS graceful-terminate primitive (SIGTERM on
-  Unix; `WM_CLOSE` on Windows) used only by the GUI's switch/close flow, feature-gated out
-  of `keestart-open`. Isolates the security-critical process launch/lifecycle logic.
+  also owns `--lock` invocation (`lock`, `lock_with_timeout`), the per-OS graceful-terminate
+  primitive (`graceful_terminate`, `request_close` — SIGTERM on Unix; `WM_CLOSE` on
+  Windows), and process discovery (`is_running`, `is_running_by_pid`). Used only by the
+  GUI's switch/close flow; `keestart --open` never calls these. Isolates the
+  security-critical process launch/lifecycle logic.
 - `handover` — the one-shot open logic (unwrap → open store → resolve this host's active
-  entry → single `keepassxc` spawn), shared by `keestart-open` and the GUI's initial
+  entry → single `keepassxc` spawn), shared by `keestart --open` and the GUI's initial
   "Open now". The Switch active DB flow (below) is GUI-only and layers on top of this, not
-  inside it — `keestart-open` never switches anything.
+  inside it — `keestart --open` never switches anything.
 - GUI screens live in the `keestart` binary (egui/eframe), not in core.
+- `keestart/src/protector.rs` — constructs the real per-OS `Protector` backend for the GUI
+  binary (mirrors the `--open` mode's pattern).
+- `keestart/src/main.rs` — entry point: checks for `--open` flag to dispatch to login
+  launcher mode, otherwise runs the egui/eframe GUI. On macOS, also calls
+  `reroute_to_signed_app_if_available()` to auto-exec a signed `.app` bundle if one exists
+  alongside the bare binary.
 
-To keep the login path minimal, `keestart-open` compiles only what it needs (kdbx READ,
-`protector` unwrap, `keepassxc` spawn-only, `secret`, `workdir`); KDBX-write,
-autostart-register, and the process-discovery/terminate primitives used for switching sit
-behind Cargo features used only by `keestart`.
-
-## Switch/Close active DB flow (GUI-only, attended — never part of `keestart-open`)
+## Switch/Close active DB flow (GUI-only, attended — never part of `keestart --open`)
 ### Switch (reload/activate different entry)
 1. No-op if the target entry is already active and KeePassXC is already running for it.
 2. Detect whether `keepassxc` is currently running for this user via `keepassxc::is_running`.
@@ -373,13 +389,13 @@ not roam to other machines), resolved via `directories` (`KEESTART_HOME` test ov
 - macOS: `~/Library/Application Support/KeeStart/`
 - Linux: `~/.local/share/keestart/`
 Holds just `store.kdbx` and the sealed secret blob (perms tightened) — no config file.
-Autostart runs `keestart-open` with NO arguments (no path passed → less tamper surface):
+Autostart runs `keestart --open` with NO other arguments (less tamper surface):
 - Windows: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `KeeStart` →
-  `"<keestart-open.exe>"`. Registry via `windows`/`winreg`.
-- Linux: XDG autostart `~/.config/autostart/keestart.desktop` → `Exec=keestart-open`
+  `"<keestart.exe>" --open`. Registry via `winreg`.
+- Linux: XDG autostart `~/.config/autostart/keestart.desktop` → `Exec=keestart --open`
   (graphical session required).
 - macOS: LaunchAgent `~/Library/LaunchAgents/org.keestart.plist` (RunAtLoad) →
-  `keestart-open`; codesign the binary.
+  `<keestart> --open`; codesign the binary.
 Protector per OS: Windows Hello / macOS Secure Enclave (Touch ID·passcode) / Linux TPM2+PIN,
 keyed by a FIXED deterministic per-user identifier (no stored key name).
 keepassxc is invoked by a VALIDATED ABSOLUTE PATH stored INSIDE the authenticated store's
@@ -415,14 +431,14 @@ binary-planting).
     vector. Re-validate it exists before spawning; offer an explicit re-detect GUI action if
     it has gone stale (KeePassXC moved/reinstalled) rather than failing silently at login.
 13. Minimal attack surface: no network, no telemetry, no IPC/sockets, no plugin/dynamic
-    loading. `keestart-open` (the login path) links NO GUI and only READS the working dir.
+    loading. `keestart --open` (the login path) links NO GUI and only READS the working dir.
     Keep the dependency set small and pinned; gate CI with `cargo audit` + `cargo deny`.
 14. Trust model: the sealed blob is opaque (tamper → unwrap fails) and `store.kdbx` is
     authenticated (tamper → won't open), so their contents are trusted once opened. Still
     defensively validate entry-provided DB/keyfile paths (exist, are files); fail closed.
-15. Diagnostics: `keestart-open` writes a minimal REDACTED log (never secrets) to the OS log
-    or a working-dir logfile so silent login-time failures are diagnosable; the GUI shows
-    the last-run status. Loud in the GUI, quiet-but-logged at login.
+15. Diagnostics: `keestart --open` writes a minimal REDACTED log (never secrets) to
+    `<workdir>/login.log` and stderr so silent login-time failures are diagnosable; the GUI
+    shows the last-run status. Loud in the GUI, quiet-but-logged at login.
 
 ## GUI features
 - **First launch → Initialize screen**: probe TPM/SEP capability immediately, before any
@@ -437,7 +453,7 @@ binary-planting).
 - **Main screen sections** (separated by horizontal rules):
   - Title + one-line description (with hover tooltip)
   - Auth section showing the active backend (green, with threat-model tooltip) + inactivity
-    timeout countdown and adjustable slider
+    timeout countdown and adjustable slider. Yellow if `is_persistent()` is false (session-only).
   - KeePassXC path row (display path, Re-detect, Browse buttons)
   - Autostart row (checkbox, live-queried)
   - Status/error messages
@@ -472,7 +488,7 @@ binary-planting).
 
 ## Implementation phases
 Phase 0 – Workspace scaffolding
-  - Cargo workspace: `keestart-core` lib + `keestart-open` bin + `keestart` bin. Pin deps;
+  - Cargo workspace: `keestart-core` lib + `keestart` bin. Pin deps;
     add `cargo audit` + `cargo deny` in CI; rustfmt + clippy (deny warnings).
 Phase 1 – Core KDBX + crypto (parallelizable with Phase 2)
   - Verify plain KDBX4 (not 4.1) write→read round-trip via `keepass`-rs, self-consumed
@@ -493,24 +509,33 @@ Phase 3 – Protector layer (per-OS, one backend each; MANDATORY, no fallback)
     against real hardware (capability/provision/wrap/unwrap/delete all implemented and
     passing `#[ignore]`d hardware-gated tests). Wraps via AES-256-GCM keyed by
     SHA-256(signature over a fixed challenge) — confirmed deterministic on real hardware.
-    MacSecureEnclave (SecAccessControl / Touch ID·passcode); TpmPin (tss-esapi, TPM2
-    seal + auth-value PIN, DA lockout set explicitly via fixed, non-exponential
-    `maxTries`/`recoveryTime`/`lockoutRecoveryTime` — don't rely on vendor defaults, don't
-    build our own escalating-backoff on top). Capability probe (TPM/SEP) → REFUSE setup if
-    none, checked at GUI first-launch before any Add-DB UI. wrap/unwrap. Spike real-hardware
-    TPM DA-lockout behavior — explicitly confirm a triggered lockout survives a reboot
-    (the whole security rationale for a short PIN depends on this) — plus fTPM
-    lockout-state persistence, and PIN-enroll/reset + lockout UX.
+  - MacSecureEnclave — **DONE** (`keestart-core::mac_secure_enclave`): ECIES encryption
+    with SecAccessControl (Touch ID·passcode). Supports both persistent
+    (DataProtectionKeychain, requires codesigning) and in-memory (session-only) modes.
+    `is_persistent()`/`ensure_persistence_known()` for mode detection.
+  - TpmPin (tss-esapi, TPM2 seal + auth-value PIN, DA lockout set explicitly via fixed,
+    non-exponential `maxTries`/`recoveryTime`/`lockoutRecoveryTime` — don't rely on vendor
+    defaults, don't build our own escalating-backoff on top). **NOT YET IMPLEMENTED** —
+    Linux currently uses a `NoProtectorAvailable` stub.
+  - Capability probe (TPM/SEP) → REFUSE setup if none, checked at GUI first-launch before
+    any Add-DB UI. wrap/unwrap. Spike real-hardware TPM DA-lockout behavior — explicitly
+    confirm a triggered lockout survives a reboot (the whole security rationale for a short
+    PIN depends on this) — plus fTPM lockout-state persistence, and PIN-enroll/reset +
+    lockout UX.
 Phase 4 – Autostart integration (per-OS, behind trait)
-  - Windows Run key; Linux .desktop; macOS LaunchAgent. register/deregister/status.
-Phase 5 – `keestart-open` login launcher (one-shot, no resident process, no GUI)
-  - unwrap sealed blob (deterministic key) → open `store.kdbx` in-process → read keepassxc
-    path + the active entry from the settings record → spawn ONE
-    `<keepassxc-abs> --pw-stdin [--keyfile <kf>] <maindb>`, pipe password, zeroize, exit.
-    No loop, no per-entry logic — only one DB is ever involved.
+  - **DONE**: Windows Run key; Linux .desktop; macOS LaunchAgent (with `--open` flag).
+    register/deregister/status.
+Phase 5 – `keestart --open` login launcher (one-shot, no resident process, no GUI)
+  - **DONE** (merged into `keestart` binary as `--open` mode): unwrap sealed blob
+    (deterministic key) → open `store.kdbx` in-process → read keepassxc path + the active
+    entry from the settings record → spawn ONE `<keepassxc-abs> --pw-stdin [--keyfile <kf>]
+    <maindb>`, pipe password, zeroize, exit. No loop, no per-entry logic — only one DB is
+    ever involved.
   - Edge cases: no active entry configured, or an instance is already
     running (rare race) → log (redacted) and exit quietly. No retry, no forceful action —
-    this binary never tries to close/replace a running instance (that's `keestart`-only).
+    this mode never tries to close/replace a running instance (that's GUI-only).
+  - On macOS, checks `protector.is_persistent()` before attempting the handover — exits
+    with a log message if the key is session-only (can't be shared across processes).
 Phase 6 – GUI (`keestart`, egui/eframe) — **DONE**
   - Implemented in `keestart::app`/`keestart::protector` (egui 0.35/eframe 0.35, `rfd` for
     native file pickers). Screens: `Fatal`, `Refused`, `Locked` (unlock with auth prompt),
@@ -518,16 +543,21 @@ Phase 6 – GUI (`keestart`, egui/eframe) — **DONE**
     orange auth indicator with "not initialized" tooltip), `Main` (full management: title,
     auth section with green indicator + timeout countdown, KeePassXC path, autostart,
     inline confirmations for remove/switch/reset, Close/Reload buttons).
-    `keepassxc::is_running`/`graceful_terminate` (the switch flow's prerequisites) live in
-    `keestart-core::keepassxc`, using `sysinfo` for process discovery and native `WM_CLOSE`
-    broadcast (Windows) / `SIGTERM` via `sysinfo::Process::kill_with` (Unix); never a
-    forceful kill on timeout (fails closed per the flow below). Switch/close uses a
-    frame-by-frame polling state machine (`SwitchPhase::Closing`) — no blocking threads or
-    `std::thread::sleep()`. All buttons have hover tooltips. Inactivity timeout with
-    countdown and adjustable slider. Reset returns to `Screen::Initialize`.
+    `keepassxc::is_running`/`graceful_terminate`/`request_close` (the switch flow's
+    prerequisites) live in `keestart-core::keepassxc`, using `sysinfo` for process discovery
+    and native `WM_CLOSE` broadcast (Windows) / `SIGTERM` via `sysinfo::Process::kill_with`
+    (Unix); never a forceful kill on timeout (fails closed per the flow below). Switch/close
+    uses a frame-by-frame polling state machine (`SwitchPhase::Closing`) — no blocking
+    threads or `std::thread::sleep()`. All buttons have hover tooltips. Inactivity timeout
+    with countdown and adjustable slider. Reset returns to `Screen::Initialize`.
     Manually verified: launches without crashing against a clean `KEESTART_HOME`, lands on
     the Initialize screen.
 Phase 7 – Packaging & signing
+  - **DONE** (macOS): `post_build.rs` handles code-signing with Apple Development
+    certificate, provisioning profile creation/embedding, `cargo bundle` for `.app` creation,
+    and codesigning with `keychain-access-groups` entitlement. `setup.sh` automates the
+    full setup (Rust toolchain, cargo-post/cargo-bundle, signing identity, provisioning
+    profile).
   - Windows code-sign, macOS codesign+notarize (required for Secure Enclave), Linux
     tarball/AppImage. Ship both binaries; `cargo deny`/`audit` gate in CI.
 
@@ -550,15 +580,16 @@ Phase 7 – Packaging & signing
   opens. Remove → no longer opens at login. Reset → returns to Initialize screen.
 
 ## Scope
-Included: two-binary workspace (`keestart` GUI + `keestart-open` launcher + `keestart-core`
-lib); a tool-managed private store (`store.kdbx`, never opened by real KeePassXC, per-machine
-and non-roaming) holding multiple main-DB entries with exactly one active entry at a time;
-single-invocation cold-start login-open; per-OS autostart; ONE mandatory hardware-throttled
-Protector per OS (Windows Hello / macOS Touch ID·passcode / Linux TPM2-PIN) keyed by a fixed
-deterministic identifier, refusing setup when no TPM/SEP; NO config file (settings live inside
-`store.kdbx`); sealed-blob file (no keyring); validated absolute keepassxc path stored in
-the settings record; GUI including the attended switch-active-DB flow, Close button,
-guided initialization, inactivity timeout with adjustable countdown.
+Included: single-binary workspace (`keestart` GUI + `keestart --open` launcher +
+`keestart-core` lib); a tool-managed private store (`store.kdbx`, never opened by real
+KeePassXC, per-machine and non-roaming) holding multiple main-DB entries with exactly one
+active entry at a time; single-invocation cold-start login-open; per-OS autostart; ONE
+mandatory hardware-throttled Protector per OS (Windows Hello / macOS Touch ID·passcode /
+Linux TPM2-PIN) keyed by a fixed deterministic identifier, refusing setup when no TPM/SEP;
+NO config file (settings live inside `store.kdbx`); sealed-blob file (no keyring); validated
+absolute keepassxc path stored in the settings record; GUI including the attended
+switch-active-DB flow, Close button, guided initialization, inactivity timeout with
+adjustable countdown; macOS code-signing pipeline (`post_build.rs` + `setup.sh`).
 Excluded (v1): simultaneous multiple main DBs open at once; native KeePassXC AutoOpen-group
 cascade (see "Why single-active-DB"); user-chosen store location / multiple stores;
 FIDO2/YubiKey & no-stored-secret modes; no-prompt or software-KDF fallback;
@@ -583,7 +614,7 @@ syncing; portable/USB mode.
    hardware-gated tests (`windows_hello::tests::
    provision_wrap_unwrap_roundtrip_against_real_windows_hello` and `handover::tests::
    open_active_entry_end_to_end_with_real_windows_hello`, the latter driving the exact
-   code path `keestart-open`'s real `main()` runs, down to spawning a stand-in
+   code path `keestart --open`'s real `main()` runs, down to spawning a stand-in
    `keepassxc` process) both pass end-to-end against real, interactively-completed
    Windows Hello prompts — provision → wrap (sign) → unwrap (sign again) round-trips the
    master secret correctly. No dual-path try-this-then-that logic was needed or written;
@@ -653,7 +684,10 @@ Concrete pointers gathered during design research — check these first before r
   + a hidden message-only window only if the no-window path is empirically proven to fail.
 - **macOS Secure Enclave**: `SecAccessControlCreateWithFlags` with
   `kSecAccessControlUserPresence` or `.biometryCurrentSet`, key generated with
-  `kSecAttrTokenIDSecureEnclave`.
+  `kSecAttrTokenIDSecureEnclave`. Implemented in `keestart-core::mac_secure_enclave` using
+  `security-framework` crate. ECIES encryption (public key encrypts, private key decrypts
+  with Touch ID/passcode gate). Supports both persistent (DataProtectionKeychain) and
+  in-memory (session-only) modes.
 - **Linux TPM2**: `tss-esapi` crate; seal via `TPM2_Create` with an auth-value policy (the
   tool's own PIN). Set the DA-lockout policy explicitly at provision time via
   `TPM2_DictionaryAttackParameters` — three FIXED parameters, not exponential/escalating:
@@ -679,3 +713,12 @@ Concrete pointers gathered during design research — check these first before r
   owner-only by NTFS ACL default since Windows Vista's profile redesign — verify once with
   `icacls "%LOCALAPPDATA%\KeeStart"` in Phase 2 rather than assuming or pre-building
   custom ACL-hardening code against an unconfirmed premise.
+- **macOS reroute-to-signed-app**: `main.rs`'s `reroute_to_signed_app_if_available()`
+  checks if the current process is running from a bare binary but a signed `.app` bundle
+  exists in the same directory, and auto-execs the `.app` binary instead. This ensures the
+  user always gets persistent SEP key storage even when launching the bare binary.
+- **macOS code-signing pipeline**: `post_build.rs` automates the full signing process:
+  find Apple Development certificate + Team ID, inject Team ID into Xcode project template,
+  create provisioning profile via xcodebuild if needed, run `cargo bundle` to create `.app`,
+  embed provisioning profile + entitlements, codesign with `keychain-access-groups`.
+  `setup.sh` automates the one-time environment setup.
