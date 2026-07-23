@@ -23,4 +23,3 @@ zeroize = "1.9.0"
 name = "keestart"
 identifier = "org.keestart.keestart"
 icon = []
-osx_bundle_skip_dmg = true

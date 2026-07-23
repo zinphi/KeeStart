@@ -1,0 +1,96 @@
+//! Auth section: backend name (colored), Lock button, inactivity timeout slider.
+//!
+//! The timeout value is persisted in the store's settings record. A value of 0
+//! means auto-lock is disabled (infinite timeout).
+
+use eframe::egui;
+
+use keestart_core::secret::master_secret_to_password;
+use keestart_core::workdir::Workdir;
+
+use crate::app::common::*;
+use crate::app::unlocked::MainScreen;
+
+/// Render the Auth section row: backend name (green/orange), Lock button, timeout input.
+///
+/// The timeout is a numeric text field. Enter 0 to disable auto-lock (infinite).
+/// Non-zero values are clamped to 30..=900 on blur.
+pub fn render_protector_row(ui: &mut egui::Ui, workdir: &Workdir, main: &mut MainScreen) {
+    let is_unlocked = main.unlocked.is_some();
+    let auth_color = if is_unlocked {
+        COLOR_AUTH_UNLOCKED
+    } else {
+        COLOR_AUTH_LOCKED
+    };
+
+    let tooltip = if is_unlocked {
+        protector_tooltip_unlocked()
+    } else {
+        "Locked. Authenticate to unlock the private store.".to_string()
+    };
+
+    let mut lock_clicked = false;
+
+    ui.horizontal(|ui| {
+        ui.label("Auth:");
+        let resp = ui.colored_label(auth_color, protector_full_label());
+        resp.on_hover_text(tooltip);
+
+        if main.unlocked.is_some() {
+            let lock_btn = ui
+                .button("Lock")
+                .on_hover_text("Lock the store immediately, requiring authentication to unlock.");
+            if lock_btn.clicked() {
+                lock_clicked = true;
+            }
+
+            if !lock_clicked {
+                // Display countdown or "disabled".
+                if main.timeout_secs == 0 {
+                    ui.colored_label(COLOR_ERROR, "Auto-lock: disabled");
+                } else {
+                    let elapsed = main.last_activity.elapsed().as_secs();
+                    let remaining = main.timeout_secs.saturating_sub(elapsed);
+                    ui.label(format!("Auto-lock: {remaining}s /"));
+                }
+
+                // Numeric text field for timeout (0 = disabled, 30..=900 otherwise).
+                let mut timeout_str = main.timeout_secs.to_string();
+                let resp = ui
+                    .add(egui::TextEdit::singleline(&mut timeout_str).desired_width(30.0))
+                    .on_hover_text("Auto-lock timeout in seconds (0 = disabled, 30\u{2013}900).");
+                if resp.changed() || resp.lost_focus() {
+                    if let Ok(val) = timeout_str.trim().parse::<u64>() {
+                        let clamped = if val == 0 { 0 } else { val.clamp(30, 900) };
+                        if clamped != main.timeout_secs {
+                            main.timeout_secs = clamped;
+                            persist_timeout(workdir, main);
+                        }
+                    }
+                }
+                ui.label("s");
+            }
+        }
+    });
+
+    if lock_clicked {
+        main.lock_requested = true;
+    }
+}
+
+/// Persist the current timeout value to the store's settings record.
+fn persist_timeout(workdir: &Workdir, main: &mut MainScreen) {
+    let Some(state) = &mut main.unlocked else {
+        return;
+    };
+    state.store.set_timeout_secs(main.timeout_secs);
+    if let Err(e) = workdir.write_store(
+        &state.store,
+        &master_secret_to_password(&state.master_secret),
+    ) {
+        main.notifications.push(Notification {
+            kind: NotificationKind::Error(format!("Could not save timeout: {e}")),
+            created_at: std::time::Instant::now(),
+        });
+    }
+}

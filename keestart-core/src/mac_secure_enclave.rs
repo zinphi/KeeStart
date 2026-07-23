@@ -12,16 +12,14 @@
 //!
 //! The SEP key is created with `DataProtectionKeychain` location so it
 //! survives process restarts and can be shared between the `keestart` GUI
-//! and `keestart-open` login launcher. This requires the binary to be
+//! and `keestart --open` login launcher. This requires the binary to be
 //! codesigned with the `keychain-access-groups` entitlement and a valid
 //! provisioning profile.
 //!
 //! When running unsigned (e.g. `cargo run`), `SecKey::new()` returns
-//! `errSecMissingEntitlement (-34018)`. The backend detects this and
-//! falls back to an **in-memory** key cached via `RefCell`, which works
-//! within a single process lifetime but cannot be shared across processes.
-//! `is_persistent()` returns `false` in this mode, and the GUI shows a
-//! yellow auth indicator with instructions for codesigning.
+//! `errSecMissingEntitlement (-34018)`. The backend's `capability()` method
+//! probes for this and returns `Unavailable`, so the GUI shows the `Refused`
+//! screen — no silent fallback or session-only mode.
 
 use std::cell::RefCell;
 
@@ -46,14 +44,15 @@ const ERR_MISSING_ENTITLEMENT: isize = -34018;
 /// The macOS Secure Enclave `Protector` backend.
 ///
 /// Caches the SEP key in a `RefCell` so `provision`, `wrap`, and `unwrap`
-/// all operate on the same key within a single process lifetime.  Not
-/// `Sync` (only used on the GUI's main thread / single-threaded login
-/// binary).
+/// all operate on the same key within a single process lifetime. Not `Sync`
+/// (only used on the GUI's main thread / single-threaded login binary).
+///
+/// Requires the process to be codesigned with the `keychain-access-groups`
+/// entitlement for persistent key storage. Unsigned processes will fail
+/// `capability()` with `Unavailable`.
 #[derive(Debug, Default)]
 pub struct MacSecureEnclaveProtector {
     key: RefCell<Option<SecKey>>,
-    /// Set to `false` when key creation failed with -34018 (in-memory only).
-    persistent: RefCell<bool>,
 }
 
 impl MacSecureEnclaveProtector {
@@ -67,22 +66,35 @@ impl MacSecureEnclaveProtector {
 
 impl Protector for MacSecureEnclaveProtector {
     fn capability(&self) -> Result<(), ProtectorError> {
+        // Try to create a probe key with DataProtectionKeychain to
+        // determine whether the process has the necessary entitlements.
         let name = format!("org.keestart.probe.{}", fastrand::u64(..));
         let mut options = GenerateKeyOptions::default();
         options
             .set_key_type(KeyType::ec())
             .set_size_in_bits(256)
             .set_label(&name)
-            .set_token(Token::SecureEnclave);
-        let key = SecKey::new(&options)
-            .map_err(|e| ProtectorError::Backend(format!("Secure Enclave probe failed: {e}")))?;
-        let _ = key.delete();
-        Ok(())
+            .set_token(Token::SecureEnclave)
+            .set_location(Location::DataProtectionKeychain);
+        match SecKey::new(&options) {
+            Ok(key) => {
+                let _ = key.delete();
+                // DataProtectionKeychain works — fully capable.
+                Ok(())
+            }
+            Err(e) if e.code() == ERR_MISSING_ENTITLEMENT => {
+                // Missing codesigning entitlements — refuse entirely.
+                Err(ProtectorError::Unavailable)
+            }
+            Err(e) => Err(ProtectorError::Backend(format!(
+                "Secure Enclave probe failed: {e}"
+            ))),
+        }
     }
 
     fn provision(&self, key_id: &str) -> Result<(), ProtectorError> {
         let _ = delete_key(key_id);
-        let new_key = self.create_sep_key(key_id)?;
+        let new_key = create_sep_key(key_id)?;
         self.key.replace(Some(new_key));
         Ok(())
     }
@@ -129,32 +141,6 @@ impl Protector for MacSecureEnclaveProtector {
         self.key.take();
         Ok(())
     }
-
-    fn is_persistent(&self) -> bool {
-        *self.persistent.borrow()
-    }
-
-    fn ensure_persistence_known(&self) {
-        // Try to create a probe key with DataProtectionKeychain to
-        // determine whether the process has the necessary entitlements.
-        // This is called once at app startup so `is_persistent()` gives
-        // the right answer before any real key operations happen.
-        let name = format!("org.keestart.probe.{}", fastrand::u64(..));
-        let options = make_key_options(&name);
-        match SecKey::new(&options) {
-            Ok(key) => {
-                let _ = key.delete();
-                // DataProtectionKeychain works — persistent mode.
-                *self.persistent.borrow_mut() = true;
-            }
-            Err(e) if e.code() == ERR_MISSING_ENTITLEMENT => {
-                *self.persistent.borrow_mut() = false;
-            }
-            Err(_) => {
-                // Other errors: don't change the default.
-            }
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -162,7 +148,7 @@ impl Protector for MacSecureEnclaveProtector {
 // ---------------------------------------------------------------------------
 
 impl MacSecureEnclaveProtector {
-    /// Return the cached SEP key, or create one.
+    /// Return the cached SEP key, or find/create one.
     fn get_or_create_cached_key(&self, key_id: &str) -> Result<SecKey, ProtectorError> {
         if let Some(key) = self.key.borrow().as_ref() {
             return Ok(key.clone());
@@ -171,35 +157,29 @@ impl MacSecureEnclaveProtector {
             self.key.replace(Some(key.clone()));
             return Ok(key);
         }
-        let new_key = self.create_sep_key(key_id)?;
+        let new_key = create_sep_key(key_id)?;
         self.key.replace(Some(new_key.clone()));
         Ok(new_key)
-    }
-
-    fn create_sep_key(&self, key_id: &str) -> Result<SecKey, ProtectorError> {
-        let options = make_key_options(key_id);
-        match SecKey::new(&options) {
-            Ok(key) => Ok(key),
-            Err(e) if e.code() == ERR_MISSING_ENTITLEMENT => {
-                *self.persistent.borrow_mut() = false;
-                let mem_options = make_memory_only_options(key_id);
-                SecKey::new(&mem_options).map_err(|e2| {
-                    ProtectorError::Backend(format!(
-                        "could not create Secure Enclave key (entitlements missing \
-                         for persistent keychain, and in-memory creation also failed: {e2})"
-                    ))
-                })
-            }
-            Err(e) => Err(ProtectorError::Backend(format!(
-                "could not create Secure Enclave key: {e}"
-            ))),
-        }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Key management helpers
+// Key creation and management helpers
 // ---------------------------------------------------------------------------
+
+/// Create a Secure Enclave key with DataProtectionKeychain persistence,
+/// requiring a properly codesigned binary with keychain-access-groups
+/// entitlement.
+fn create_sep_key(key_id: &str) -> Result<SecKey, ProtectorError> {
+    let options = make_key_options(key_id);
+    match SecKey::new(&options) {
+        Ok(key) => Ok(key),
+        Err(e) if e.code() == ERR_MISSING_ENTITLEMENT => Err(ProtectorError::Unavailable),
+        Err(e) => Err(ProtectorError::Backend(format!(
+            "could not create Secure Enclave key: {e}"
+        ))),
+    }
+}
 
 fn make_key_options(label: &str) -> GenerateKeyOptions {
     let access = build_access_control();
@@ -211,22 +191,6 @@ fn make_key_options(label: &str) -> GenerateKeyOptions {
         .set_token(Token::SecureEnclave)
         .set_access_control(access)
         .set_location(Location::DataProtectionKeychain);
-    options
-}
-
-/// In-memory-only key options: no DataProtectionKeychain, no keychain
-/// persistence. Works without entitlements but the key is lost on process
-/// exit and cannot be shared between keestart and keestart-open.
-fn make_memory_only_options(label: &str) -> GenerateKeyOptions {
-    let access = build_access_control();
-    let mut options = GenerateKeyOptions::default();
-    options
-        .set_key_type(KeyType::ec())
-        .set_size_in_bits(256)
-        .set_label(label)
-        .set_token(Token::SecureEnclave)
-        .set_access_control(access);
-    // No set_location → key is in-memory only.
     options
 }
 

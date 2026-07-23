@@ -24,6 +24,7 @@ const FIELD_KEYFILE_PATH: &str = "keestart:keyfile_path";
 const SETTING_KEEPASSXC_PATH: &str = "keestart:keepassxc_path";
 const SETTING_SCHEMA_VERSION: &str = "keestart:schema_version";
 const SETTING_ACTIVE_ENTRY: &str = "keestart:active_entry";
+const SETTING_TIMEOUT_SECS: &str = "keestart:timeout_secs";
 
 /// Current on-disk schema version of the private store.
 pub const SCHEMA_VERSION: &str = "1";
@@ -40,6 +41,9 @@ pub enum KdbxError {
     /// The given absolute main-DB path is already registered under another entry.
     #[error("a main database entry with this path is already registered")]
     DuplicatePath,
+    /// The given title is already used by another entry.
+    #[error("a main database entry with this name is already registered")]
+    DuplicateTitle,
     /// No entry exists for the given identifier.
     #[error("no matching entry found in the private store")]
     EntryNotFound,
@@ -116,11 +120,13 @@ impl Store {
     /// Add a new main-DB entry.
     ///
     /// Rejects a duplicate `main_db_path` (same absolute path already
-    /// registered is almost certainly a mistake). The first entry ever added
+    /// registered is almost certainly a mistake) and a duplicate `title`
+    /// (same name already used by another entry). The first entry ever added
     /// to a fresh store automatically becomes the active entry.
     ///
     /// # Errors
-    /// Returns [`KdbxError::DuplicatePath`] if `main_db_path` is already registered.
+    /// Returns [`KdbxError::DuplicatePath`] if `main_db_path` is already registered,
+    /// or [`KdbxError::DuplicateTitle`] if `title` is already used.
     pub fn add_entry(
         &mut self,
         title: &str,
@@ -130,6 +136,9 @@ impl Store {
     ) -> Result<Uuid, KdbxError> {
         if self.entries().any(|e| e.main_db_path == main_db_path) {
             return Err(KdbxError::DuplicatePath);
+        }
+        if self.entries().any(|e| e.title == title) {
+            return Err(KdbxError::DuplicateTitle);
         }
         let was_empty = self.db.num_entries() == 0;
         let id = {
@@ -153,12 +162,14 @@ impl Store {
     /// `active_entry` pointer, if it points at this entry) intact.
     ///
     /// Rejects a `main_db_path` already registered under a DIFFERENT entry
-    /// (re-registering the same path on the same entry is of course fine).
+    /// (re-registering the same path on the same entry is of course fine),
+    /// and a `title` already used by a DIFFERENT entry.
     /// A `None` keyfile clears any previously stored one.
     ///
     /// # Errors
     /// Returns [`KdbxError::DuplicatePath`] if `main_db_path` is registered
-    /// under another entry, or [`KdbxError::EntryNotFound`] if `id` is unknown.
+    /// under another entry, [`KdbxError::DuplicateTitle`] if `title` is used
+    /// by another entry, or [`KdbxError::EntryNotFound`] if `id` is unknown.
     pub fn update_entry(
         &mut self,
         id: Uuid,
@@ -172,6 +183,9 @@ impl Store {
             .any(|e| e.id != id && e.main_db_path == main_db_path)
         {
             return Err(KdbxError::DuplicatePath);
+        }
+        if self.entries().any(|e| e.id != id && e.title == title) {
+            return Err(KdbxError::DuplicateTitle);
         }
         let mut entry = self
             .db
@@ -269,6 +283,19 @@ impl Store {
     #[must_use]
     pub fn schema_version(&self) -> Option<String> {
         self.get_custom_data_string(SETTING_SCHEMA_VERSION)
+    }
+
+    /// The inactivity timeout in seconds, or `0` if auto-lock is disabled.
+    #[must_use]
+    pub fn timeout_secs(&self) -> u64 {
+        self.get_custom_data_string(SETTING_TIMEOUT_SECS)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(60)
+    }
+
+    /// Persist the inactivity timeout in seconds. `0` means disabled.
+    pub fn set_timeout_secs(&mut self, secs: u64) {
+        self.set_custom_data_string(SETTING_TIMEOUT_SECS, secs.to_string());
     }
 
     fn get_custom_data_string(&self, key: &str) -> Option<String> {

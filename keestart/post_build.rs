@@ -74,7 +74,7 @@ fn run() -> Result<(), String> {
     // ------------------------------------------------------------------
     println!("post_build: running cargo bundle...");
     let status = Command::new("cargo")
-        .args(["bundle"])
+        .args(["bundle", "--format", "osx"])
         .current_dir(&manifest_dir)
         .status()
         .map_err(|e| format!("cargo bundle failed: {e}"))?;

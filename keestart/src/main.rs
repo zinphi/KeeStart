@@ -15,10 +15,9 @@ use std::io::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use keestart_core::handover;
-use keestart_core::protector::Protector;
 use keestart_core::workdir::Workdir;
 
-mod app;
+pub mod app;
 mod protector;
 
 /// Application entry point.
@@ -60,7 +59,7 @@ fn main() -> eframe::Result<()> {
 /// One-shot login launcher (see plan.md's `keestart --open` dataflow).
 ///
 /// Replaces the former `keestart-open` binary. The entire flow is:
-/// resolve workdir → construct per-OS Protector → check persistence →
+/// resolve workdir → construct per-OS Protector →
 /// handover::open_active_entry (unwrap → open store → resolve active entry
 /// → spawn keepassxc → exit).
 ///
@@ -116,18 +115,6 @@ fn run_login_open() {
         }
         NoProtectorAvailable
     };
-
-    // On macOS without codesigning entitlements, the SEP key is session-only
-    // (in-memory) — it cannot be shared across processes. Exit with a log
-    // message rather than attempting the handover (which would fail).
-    if !protector.is_persistent() {
-        log_status(
-            &workdir,
-            "session-only keychain — auto-open at login requires \
-             codesigning with keychain-access-groups entitlement",
-        );
-        std::process::exit(0);
-    }
 
     // Run the one-shot handover flow: unwrap → open store → resolve active
     // entry → spawn keepassxc.
