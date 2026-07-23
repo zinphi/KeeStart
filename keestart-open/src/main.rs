@@ -12,23 +12,22 @@ use std::io::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use keestart_core::handover;
-#[cfg(not(target_os = "windows"))]
-use keestart_core::protector::{Protector, ProtectorError, SealedBlob};
-#[cfg(not(target_os = "windows"))]
+use keestart_core::protector::Protector;
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "windows")))]
+use keestart_core::protector::{ProtectorError, SealedBlob};
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "windows")))]
 use keestart_core::secret::MasterSecret;
 use keestart_core::workdir::Workdir;
 
-/// Placeholder `Protector`: no real hardware-backed backend is implemented
-/// yet for this OS. macOS Secure Enclave / Linux TPM2+PIN are real,
-/// hardware-gated work that needs a spike on real hardware before shipping
-/// (see plan.md's Phase 3; Windows Hello is done — see
-/// `keestart_core::windows_hello`). This type NEVER wraps or unwraps
-/// anything — it only ever fails closed, exactly as required on a machine
-/// with no usable TPM/SEP. It is intentionally NOT a software-KDF fallback.
-#[cfg(not(target_os = "windows"))]
+/// Placeholder `Protector` for Linux: TPM2+PIN is real, hardware-gated
+/// work that needs a spike on real hardware before shipping (see plan.md's
+/// Phase 3). This type NEVER wraps or unwraps anything — it only ever fails
+/// closed, exactly as required on a machine with no usable TPM. It is
+/// intentionally NOT a software-KDF fallback.
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "windows")))]
 struct NoProtectorAvailable;
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "windows")))]
 impl Protector for NoProtectorAvailable {
     fn capability(&self) -> Result<(), ProtectorError> {
         Err(ProtectorError::Unavailable)
@@ -64,8 +63,23 @@ fn main() {
 
     #[cfg(target_os = "windows")]
     let protector = keestart_core::windows_hello::WindowsHelloProtector::new();
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    let protector = keestart_core::mac_secure_enclave::MacSecureEnclaveProtector::new();
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "windows")))]
     let protector = NoProtectorAvailable;
+
+    // On macOS without codesigning entitlements, the SEP key is session-only
+    // (in-memory) — it cannot be shared across processes.  If the GUI created
+    // a key in its own process, keestart-open (a separate process) won't find
+    // it, and even if it provisions a new key that new key won't decrypt the
+    // existing sealed blob.  Log this clearly instead of failing silently.
+    if !protector.is_persistent() {
+        log_status(
+            &workdir,
+            "session-only keychain — auto-open at login requires codesigning with keychain-access-groups entitlement",
+        );
+        std::process::exit(0);
+    }
 
     match handover::open_active_entry(&protector, &workdir) {
         Ok(()) => {

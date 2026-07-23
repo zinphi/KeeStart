@@ -1,11 +1,4 @@
 //! The GUI's state machine and screens.
-//!
-//! `keestart` is the only binary that ever writes the working directory
-//! (see plan.md's Architecture section). Screens: first-launch capability
-//! refusal, unlock-existing-store, and the main management screen (a
-//! selectable list of main-DB entries with Add / Remove / Activate buttons
-//! next to it, plus Reset all, Autostart toggle, and the Threat-model
-//! notice) per plan.md's "GUI features" section.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -35,6 +28,64 @@ const PROTECTOR_WINDOWS_HELLO: &str = "\u{1F510} Windows Hello";
 const PROTECTOR_TOUCH_ID: &str = "\u{1F464} Touch ID / Passcode";
 const PROTECTOR_TPM_PIN: &str = "\u{1F511} TPM 2.0 + PIN";
 
+fn protector_step1_label() -> &'static str {
+    match keestart_core::protector::Backend::for_current_os() {
+        keestart_core::protector::Backend::WindowsHello => {
+            "Create a Windows Hello key for this device"
+        }
+        keestart_core::protector::Backend::MacSecureEnclave => {
+            "Create a Secure Enclave key for this device"
+        }
+        keestart_core::protector::Backend::TpmPin => "Create a TPM-backed key for this device",
+    }
+}
+
+fn protector_step1_tooltip() -> &'static str {
+    match keestart_core::protector::Backend::for_current_os() {
+        keestart_core::protector::Backend::WindowsHello => {
+            "Prompts Windows Hello to create a hardware-backed key bound to this device."
+        }
+        keestart_core::protector::Backend::MacSecureEnclave => {
+            "Creates a Secure Enclave key on this device. No auth prompt — the key is created \
+             silently and will trigger Touch ID / passcode only when it is used to decrypt."
+        }
+        keestart_core::protector::Backend::TpmPin => {
+            "Prompts for a TPM PIN to create a hardware-backed key bound to this device."
+        }
+    }
+}
+
+fn protector_step2_tooltip() -> &'static str {
+    match keestart_core::protector::Backend::for_current_os() {
+        keestart_core::protector::Backend::WindowsHello => {
+            "Prompts Windows Hello to unlock the key and seal the master secret."
+        }
+        keestart_core::protector::Backend::MacSecureEnclave => {
+            "Encrypts the master secret with the Secure Enclave public key. No auth prompt — \
+             public-key encryption does not require authentication."
+        }
+        keestart_core::protector::Backend::TpmPin => {
+            "Prompts for the TPM PIN to unlock the key and seal the master secret."
+        }
+    }
+}
+
+fn protector_provision_error() -> &'static str {
+    match keestart_core::protector::Backend::for_current_os() {
+        keestart_core::protector::Backend::WindowsHello => "Windows Hello key creation failed",
+        keestart_core::protector::Backend::MacSecureEnclave => "Secure Enclave key creation failed",
+        keestart_core::protector::Backend::TpmPin => "TPM key creation failed",
+    }
+}
+
+fn protector_sealing_error() -> &'static str {
+    match keestart_core::protector::Backend::for_current_os() {
+        keestart_core::protector::Backend::WindowsHello => "Windows Hello sealing failed",
+        keestart_core::protector::Backend::MacSecureEnclave => "Secure Enclave sealing failed",
+        keestart_core::protector::Backend::TpmPin => "TPM sealing failed",
+    }
+}
+
 const TOOLTIP_WINDOWS_HELLO: &str =
     "Hardware-backed authentication via Windows Hello (TPM-protected PIN/biometric).\n\
      The secret is bound to this device \u{2014} no offline brute force possible.\n\
@@ -53,14 +104,11 @@ const TOOLTIP_TPM_PIN: &str =
      Anti-hammering: after maxTries wrong attempts, the TPM locks out for recoveryTime.\n\
      Does NOT protect against another process running as the same OS user.";
 
-/// Tooltip shown on the auth label when the store has not been initialized yet.
 const TOOLTIP_UNINITIALIZED: &str =
     "Not yet initialized. Click \u{201C}Initialize store\u{201D} below to set it up.";
 
-/// Tooltip shown on the auth label when the store is locked.
 const TOOLTIP_LOCKED: &str = "Locked. Authenticate to unlock the private store.";
 
-/// Prefix prepended to the backend tooltip when the store is unlocked.
 const TOOLTIP_UNLOCKED_PREFIX: &str = "Unlocked.\n";
 
 pub struct App {
@@ -91,6 +139,9 @@ impl App {
                 };
             }
         };
+        protector.ensure_persistence_known();
+        let persistent = protector.is_persistent();
+
         let screen = match protector.capability() {
             Err(e) => Screen::Refused(format!(
                 "{e}. KeeStart requires Windows Hello (TPM-backed), macOS Touch ID/Secure \
@@ -99,7 +150,13 @@ impl App {
             )),
             Ok(()) => {
                 if workdir.store_path().is_file() {
-                    Screen::Locked { error: None }
+                    if !persistent {
+                        let _ = remove_file_if_exists(&workdir.store_path());
+                        let _ = remove_file_if_exists(&workdir.sealed_blob_path());
+                        Screen::Initialize
+                    } else {
+                        Screen::Locked { error: None }
+                    }
                 } else {
                     Screen::Initialize
                 }
@@ -143,8 +200,7 @@ impl eframe::App for App {
                     }
                     Screen::Initialize => {
                         let workdir = workdir.as_ref().expect("workdir resolved when Initialize");
-                        let next = render_initialize(ui, protector.as_ref(), workdir);
-                        next
+                        render_initialize(ui, protector.as_ref(), workdir)
                     }
                     Screen::Main(main) => {
                         let workdir = workdir.as_ref().expect("workdir resolved when Main");
@@ -152,7 +208,6 @@ impl eframe::App for App {
                         if locked {
                             Some(Screen::Locked { error: None })
                         } else if !workdir.store_path().is_file() {
-                            // Reset deleted the store — go back to Initialize.
                             Some(Screen::Initialize)
                         } else {
                             None
@@ -181,10 +236,6 @@ fn render_refused(ui: &mut egui::Ui, message: &str) {
     ui.label(message);
 }
 
-/// First-run initialization screen. Shows title, auth section (red to
-/// indicate uninitialized state), and two consecutive buttons for each
-/// initialization step. After successful initialization, transitions to
-/// the full management screen with the store already loaded in memory.
 fn render_initialize(
     ui: &mut egui::Ui,
     protector: &dyn Protector,
@@ -192,9 +243,6 @@ fn render_initialize(
 ) -> Option<Screen> {
     use keestart_core::protector::Backend;
 
-    // Persist initialization progress across frames via a local static.
-    // This is safe because the function is only called from the Initialize
-    // screen, which is replaced once initialization completes.
     static PHASE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
     ui.heading("KeeStart");
@@ -205,7 +253,6 @@ fn render_initialize(
 
     ui.separator();
 
-    // Auth section — show the active backend in red (not yet initialized).
     let backend = Backend::for_current_os();
     let (label, _tooltip) = match backend {
         Backend::WindowsHello => (PROTECTOR_WINDOWS_HELLO, TOOLTIP_WINDOWS_HELLO),
@@ -220,11 +267,22 @@ fn render_initialize(
 
     ui.separator();
 
+    let persistent = protector.is_persistent();
+    if !persistent {
+        render_codesign_diagnostics(ui);
+        return None;
+    }
+
+    ui.colored_label(
+        egui::Color32::DARK_GREEN,
+        "\u{2705} Running from signed app \u{2014} persistent Secure Enclave key storage is available.",
+    );
+
+    ui.separator();
+
     let phase = PHASE.load(std::sync::atomic::Ordering::Relaxed);
-    // Capture any transition to return after the closures.
     let mut transition: Option<Screen> = None;
 
-    // Step 1: Create TPM-backed key.
     let step1_done = phase >= 1;
     ui.horizontal(|ui| {
         if step1_done {
@@ -232,11 +290,11 @@ fn render_initialize(
         } else {
             ui.label("\u{2460}");
         }
-        ui.label("Create a TPM-backed key for this device");
+        ui.label(protector_step1_label());
         if !step1_done {
-            let btn = ui.button("Authenticate").on_hover_text(
-                "Prompts Windows Hello to create a TPM-backed key bound to this device.",
-            );
+            let btn = ui
+                .button("Create key")
+                .on_hover_text(protector_step1_tooltip());
             if btn.clicked() {
                 match protector.provision(KEY_ID) {
                     Ok(()) => {
@@ -244,7 +302,8 @@ fn render_initialize(
                     }
                     Err(e) => {
                         transition = Some(Screen::Fatal(format!(
-                            "Windows Hello key creation failed: {e}"
+                            "{}: {e}",
+                            protector_provision_error()
                         )));
                     }
                 }
@@ -255,7 +314,6 @@ fn render_initialize(
         return transition;
     }
 
-    // Step 2: Seal the master secret.
     let step2_done = phase >= 2;
     ui.horizontal(|ui| {
         if step2_done {
@@ -265,9 +323,7 @@ fn render_initialize(
         }
         ui.label("Seal the master secret with that key");
         if phase == 1 && !step2_done {
-            let btn = ui.button("Authenticate").on_hover_text(
-                "Prompts Windows Hello to sign the challenge and seal the master secret.",
-            );
+            let btn = ui.button("Seal").on_hover_text(protector_step2_tooltip());
             if btn.clicked() {
                 match pwgen::generate_master_secret() {
                     Ok(master_secret) => match protector.wrap(KEY_ID, &master_secret) {
@@ -294,7 +350,7 @@ fn render_initialize(
                         }
                         Err(e) => {
                             transition =
-                                Some(Screen::Fatal(format!("Windows Hello sealing failed: {e}")));
+                                Some(Screen::Fatal(format!("{}: {e}", protector_sealing_error())));
                         }
                     },
                     Err(e) => {
@@ -310,8 +366,6 @@ fn render_initialize(
     transition
 }
 
-/// Locked screen — auth section (orange with square indicator) above a
-/// separator, then a line with description text + "Authenticate" button.
 fn render_locked(
     ui: &mut egui::Ui,
     protector: &dyn Protector,
@@ -321,6 +375,7 @@ fn render_locked(
     use keestart_core::protector::Backend;
 
     let mut unlocked_main: Option<Box<MainScreen>> = None;
+    let mut reset_to_initialize = false;
 
     ui.heading("KeeStart");
     ui.label(
@@ -330,7 +385,6 @@ fn render_locked(
 
     ui.separator();
 
-    // Auth section — orange label only (no square).
     let backend = Backend::for_current_os();
     let (label, _tooltip) = match backend {
         Backend::WindowsHello => (PROTECTOR_WINDOWS_HELLO, TOOLTIP_WINDOWS_HELLO),
@@ -345,7 +399,6 @@ fn render_locked(
 
     ui.separator();
 
-    // Bullet + description + "Authenticate" button on the same line.
     ui.horizontal(|ui| {
         ui.label("\u{2022}");
         ui.label("A private store already exists. Authenticate to unlock it.");
@@ -361,7 +414,34 @@ fn render_locked(
     });
 
     if let Some(err) = error {
+        let is_key_mismatch = err.contains("decrypt")
+            || err.contains("aes-gcm")
+            || err.contains("-69")
+            || err.contains("AuthFailed");
         ui.colored_label(egui::Color32::RED, err.as_str());
+        if is_key_mismatch {
+            ui.colored_label(
+                egui::Color32::from_rgb(200, 130, 0),
+                "The Secure Enclave key has changed. The stored credentials \
+                 cannot be decrypted. You need to reset and start fresh.",
+            );
+            ui.horizontal(|ui| {
+                let reset_btn = ui
+                    .button("Reset")
+                    .on_hover_text("Delete the old store and key, then set up from scratch.");
+                if reset_btn.clicked() {
+                    if let Err(e) = perform_reset_all(protector, workdir) {
+                        *error = Some(e);
+                    } else {
+                        reset_to_initialize = true;
+                    }
+                }
+            });
+        }
+    }
+
+    if reset_to_initialize {
+        return Some(Screen::Initialize);
     }
 
     if let Some(main) = unlocked_main {
@@ -482,7 +562,6 @@ struct MainScreen {
     pending_switch: Option<Uuid>,
     switch_phase: SwitchPhase,
     switch_target: Option<SwitchTarget>,
-    // Inactivity timeout.
     last_activity: std::time::Instant,
     timeout_secs: u64,
 }
@@ -538,7 +617,6 @@ impl MainScreen {
     }
 }
 
-/// Tooltip for the title section — explains what KeeStart does.
 const TITLE_TOOLTIP: &str = "KeeStart manages credentials for your KeePassXC databases.\n\
      It stores them in a hardware-protected private store and can\n\
      automatically open the active database at login via keestart-open.\n\n\
@@ -553,9 +631,7 @@ fn render_main(
     workdir: &Workdir,
     main: &mut MainScreen,
 ) -> bool {
-    // Inactivity timeout: lock the store if idle for too long.
     if main.unlocked.is_some() {
-        // Reset idle timer on any button click or keyboard event this frame.
         if ui.input(|i| {
             i.pointer.any_pressed()
                 || i.events
@@ -570,15 +646,12 @@ fn render_main(
         }
     }
 
-    // Request a repaint in ~1s while unlocked so the countdown updates
-    // and auto-lock fires even without user input, without burning CPU.
     if main.unlocked.is_some() {
         ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
 
     tick_switch(workdir, main);
 
-    // Title section with one-line description and hover tooltip.
     ui.horizontal(|ui| {
         ui.heading("KeeStart").on_hover_text(TITLE_TOOLTIP);
         ui.label(
@@ -589,7 +662,6 @@ fn render_main(
 
     ui.separator();
 
-    // Protector status row (replaces collapsible "Threat model" section).
     render_protector_row(ui, protector, main);
 
     ui.separator();
@@ -651,10 +723,8 @@ fn render_main(
     render_confirm_switch(ui, workdir, main);
     render_confirm_reset(ui, protector, workdir, main);
 
-    // Handle lock request from render_protector_row or inactivity timeout.
     if main.lock_requested {
         main.lock_requested = false;
-        // Zeroize the master secret before dropping the unlocked state.
         if let Some(state) = &mut main.unlocked {
             state.master_secret.zeroize();
         }
@@ -668,11 +738,7 @@ fn render_main(
     false
 }
 
-/// Show which protector backend is active, with hover tooltip for threat model.
-/// Uses `Backend::for_current_os()` to determine which backend is compiled in.
-/// Also shows inactivity timeout countdown and an adjustable timeout slider
-/// in the same line as the auth label when unlocked.
-fn render_protector_row(ui: &mut egui::Ui, _protector: &dyn Protector, main: &mut MainScreen) {
+fn render_protector_row(ui: &mut egui::Ui, protector: &dyn Protector, main: &mut MainScreen) {
     use keestart_core::protector::Backend;
 
     let backend = Backend::for_current_os();
@@ -682,23 +748,38 @@ fn render_protector_row(ui: &mut egui::Ui, _protector: &dyn Protector, main: &mu
         Backend::TpmPin => (PROTECTOR_TPM_PIN, TOOLTIP_TPM_PIN),
     };
 
-    // Track whether the Lock button was clicked (can't return from inside the closure).
+    let is_unlocked = main.unlocked.is_some();
+    let persistent = protector.is_persistent();
+
+    let auth_color = if is_unlocked && !persistent {
+        egui::Color32::from_rgb(200, 180, 0)
+    } else {
+        egui::Color32::from_rgb(0, 180, 0)
+    };
+
+    let display_tooltip = if is_unlocked {
+        let prefix = if persistent {
+            format!("{TOOLTIP_UNLOCKED_PREFIX}{tooltip}")
+        } else {
+            format!(
+                "{TOOLTIP_UNLOCKED_PREFIX}{tooltip}\n\n\
+                 \u{26A0}\u{FE0F} Session-only — Secure Enclave key is not persisted.\n\
+                 Auto-open at login is not available. Install a provisioning\n\
+                 profile with Keychain Sharing and restart."
+            )
+        };
+        prefix
+    } else {
+        tooltip.to_string()
+    };
+
     let mut lock_clicked = false;
 
     ui.horizontal(|ui| {
         ui.label("Auth:");
-
-        // Active backend (green) — only the platform-appropriate one is shown.
-        // Prepend "Unlocked. " to the tooltip when the store is unlocked.
-        let display_tooltip = if main.unlocked.is_some() {
-            format!("{TOOLTIP_UNLOCKED_PREFIX}{tooltip}")
-        } else {
-            tooltip.to_string()
-        };
-        let resp = ui.colored_label(egui::Color32::from_rgb(0, 180, 0), label);
+        let resp = ui.colored_label(auth_color, label);
         resp.on_hover_text(display_tooltip);
 
-        // Lock button right after auth label, before auto-lock items.
         if main.unlocked.is_some() {
             let lock_btn = ui
                 .button("Lock")
@@ -708,7 +789,6 @@ fn render_protector_row(ui: &mut egui::Ui, _protector: &dyn Protector, main: &mu
             }
 
             if !lock_clicked {
-                // Inactivity timeout controls — same line.
                 let elapsed = main.last_activity.elapsed().as_secs();
                 let remaining = main.timeout_secs.saturating_sub(elapsed);
                 ui.label(format!("Auto-lock: {remaining}s"));
@@ -737,13 +817,9 @@ fn tick_switch(workdir: &Workdir, main: &mut MainScreen) {
 
     if let Some(child) = lock_child {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                *lock_child = None;
-            }
+            Ok(Some(_)) => *lock_child = None,
             Ok(None) => {}
-            Err(_) => {
-                *lock_child = None;
-            }
+            Err(_) => *lock_child = None,
         }
     }
 
@@ -788,8 +864,6 @@ fn spawn_target(_workdir: &Workdir, main: &mut MainScreen, target: &SwitchTarget
     }
 }
 
-/// Close KeePassXC without reopening. Reuses the same close logic as the
-/// switch flow: fire --lock + request_close, poll each frame.
 fn close_keepassxc(_workdir: &Workdir, main: &mut MainScreen) {
     let Some(kx_path) = &main.keepassxc_path else {
         return;
@@ -885,10 +959,21 @@ fn render_autostart_row(ui: &mut egui::Ui, main: &mut MainScreen) {
                 let _cb = ui.checkbox(&mut registered, "Launch KeeStart at login")
                     .on_hover_text("Register keestart-open to run automatically at login.");
                 if registered != previous {
-                    let result = if registered { autostart::register(&exe) } else { autostart::deregister() };
+                    let result = if registered {
+                        autostart::register(&exe)
+                    } else {
+                        autostart::deregister()
+                    };
                     match result {
-                        Ok(()) => { main.status = Some("autostart updated".to_string()); main.error = None; }
-                        Err(e) => { main.error = Some(format!("could not update autostart: {e}")); main.status = None; }
+                        Ok(()) => {
+                            main.status = Some("autostart updated".to_string());
+                            main.error = None;
+                        }
+                        Err(e) => {
+                            main.error =
+                                Some(format!("could not update autostart: {e}"));
+                            main.status = None;
+                        }
                     }
                 }
             }
@@ -982,8 +1067,6 @@ fn render_entries(ui: &mut egui::Ui, workdir: &Workdir, main: &mut MainScreen) {
             }
         }
 
-        // "Close KeePassXC" button — only shown when an instance is running.
-        // Reuses the same close logic as the switch flow.
         if currently_open {
             let close_btn = ui
                 .button("Close")
@@ -1391,7 +1474,6 @@ fn submit_modify_form(
     Ok(title.to_string())
 }
 
-/// Inline remove confirmation (no popup window).
 fn render_confirm_remove(ui: &mut egui::Ui, workdir: &Workdir, main: &mut MainScreen) {
     let Some(target) = main.confirm_remove_target else {
         return;
@@ -1447,7 +1529,6 @@ fn render_confirm_remove(ui: &mut egui::Ui, workdir: &Workdir, main: &mut MainSc
     });
 }
 
-/// Inline switch confirmation (no popup window).
 fn render_confirm_switch(ui: &mut egui::Ui, workdir: &Workdir, main: &mut MainScreen) {
     let Some(target) = main.pending_switch else {
         return;
@@ -1484,7 +1565,6 @@ fn render_confirm_switch(ui: &mut egui::Ui, workdir: &Workdir, main: &mut MainSc
     });
 }
 
-/// Inline reset confirmation (no popup window).
 fn render_confirm_reset(
     ui: &mut egui::Ui,
     protector: &dyn Protector,
@@ -1492,8 +1572,9 @@ fn render_confirm_reset(
     main: &mut MainScreen,
 ) {
     ui.separator();
-    let reset = ui.button("\u{26A0}\u{FE0F} Reset all")
-        .on_hover_text("Delete ALL locally stored secrets: the private store, the hardware-protected master key, and the autostart registration.\nYour .kdbx files are NOT touched.");
+    let reset = ui
+        .button("\u{26A0}\u{FE0F} Reset all")
+        .on_hover_text("Delete ALL locally stored secrets. Your .kdbx files are NOT touched.");
     if reset.clicked() {
         main.confirm_reset = true;
     }
@@ -1515,7 +1596,7 @@ fn render_confirm_reset(
     ui.horizontal(|ui| {
         let confirm = ui
             .button("Reset all")
-            .on_hover_text("Irreversibly delete all KeeStart data. Your .kdbx files stay intact.");
+            .on_hover_text("Irreversibly delete all KeeStart data.");
         if confirm.clicked() {
             main.confirm_reset = false;
             match perform_reset_all(protector, workdir) {
@@ -1528,9 +1609,7 @@ fn render_confirm_reset(
                 }
             }
         }
-        let cancel = ui
-            .button("Cancel")
-            .on_hover_text("Abort. KeeStart data stays.");
+        let cancel = ui.button("Cancel");
         if cancel.clicked() {
             main.confirm_reset = false;
         }
@@ -1552,6 +1631,424 @@ fn keepassxc_running(main: &MainScreen) -> bool {
         .is_some()
 }
 
+// -----------------------------------------------------------------------
+// Codesign diagnostics panel
+// -----------------------------------------------------------------------
+
+/// The three prerequisites for persistent SEP key storage on macOS.
+fn render_codesign_diagnostics(ui: &mut egui::Ui) {
+    let identity = find_apple_development_identity();
+    let team_id = identity.as_ref().and_then(|id| extract_team_id(id));
+    let has_entitlement = binary_has_keychain_entitlement();
+    let profile = find_keestart_provisioning_profile_name();
+
+    let all_ok = identity.is_some() && team_id.is_some() && has_entitlement && profile.is_some();
+
+    if all_ok {
+        ui.colored_label(
+            egui::Color32::DARK_GREEN,
+            "\u{2705} All prerequisites met — launch keestart.app to activate persistent key storage.",
+        );
+        return;
+    }
+
+    ui.colored_label(
+        egui::Color32::from_rgb(200, 180, 0),
+        "\u{26A0}\u{FE0F} Auto-open at login is unavailable",
+    );
+
+    ui.add_space(6.0);
+
+    // 1. Signing identity
+    status_row(ui, identity.is_some(), "Apple Development signing identity");
+    if identity.is_some() {
+        if let Some(ref tid) = team_id {
+            ui.colored_label(egui::Color32::from_gray(140), format!("    Team ID: {tid}"));
+        }
+    } else {
+        ui.colored_label(
+            egui::Color32::from_gray(140),
+            "    Connect your Apple ID in Xcode: Settings → Accounts",
+        );
+    }
+
+    // 2. Keychain entitlement
+    status_row(ui, has_entitlement, "keychain-access-groups entitlement");
+
+    // 3. Provisioning profile
+    status_row(
+        ui,
+        profile.is_some(),
+        "Provisioning profile for org.keestart.keestart",
+    );
+    if profile.is_none() {
+        ui.colored_label(
+            egui::Color32::from_gray(140),
+            "    Xcode: macOS app with bundle ID org.keestart.keestart\n\
+                 + Keychain Sharing capability  →  Build (⌘R)",
+        );
+    }
+
+    ui.add_space(6.0);
+
+    let can_sign = identity.is_some() && team_id.is_some();
+    if can_sign {
+        let label = if has_entitlement {
+            "\u{1F504} Re-Sign Binaries"
+        } else {
+            "\u{1F512} Sign Binaries"
+        };
+        let tooltip = if has_entitlement {
+            "Re-apply the keychain-access-groups entitlement (required after every cargo build)."
+        } else {
+            "Embed the keychain-access-groups entitlement into both binaries."
+        };
+        let sign_btn = ui.button(label).on_hover_text(tooltip);
+        if sign_btn.clicked() {
+            match sign_binaries(identity.as_ref().unwrap(), team_id.as_ref().unwrap()) {
+                Ok(()) => {
+                    ui.colored_label(
+                        egui::Color32::DARK_GREEN,
+                        "\u{2705} Signed. Launch keestart.app to activate persistent key storage.",
+                    );
+                }
+                Err(e) => {
+                    ui.colored_label(egui::Color32::RED, format!("Signing failed: {e}"));
+                }
+            }
+        }
+        if !has_entitlement {
+            ui.colored_label(
+                egui::Color32::from_gray(140),
+                "Note: cargo build replaces the signature. Sign again after each build.",
+            );
+        }
+    } else if !can_sign && profile.is_none() && identity.is_some() {
+        ui.label(egui::RichText::new("To create a provisioning profile:").strong());
+        ui.label("1. Launch Xcode, create a new macOS App project");
+        ui.label("2. Set Bundle Identifier to \"org.keestart.keestart\"");
+        ui.label("3. In Signing & Capabilities, add \"Keychain Sharing\"");
+        ui.label("4. Build once (\u{2318}R) to install the provisioning profile");
+        ui.label("5. Restart KeeStart — the diagnostics update automatically");
+    } else if identity.is_none() {
+        ui.label("Connect your Apple ID in Xcode: Settings → Accounts, then restart KeeStart.");
+    } else {
+        ui.label("Complete the missing steps above, then restart KeeStart.");
+    }
+}
+
+fn status_row(ui: &mut egui::Ui, ok: bool, label: &str) {
+    ui.horizontal(|ui| {
+        if ok {
+            ui.colored_label(egui::Color32::DARK_GREEN, "\u{2705}");
+        } else {
+            ui.colored_label(egui::Color32::from_rgb(200, 130, 0), "\u{26A0}");
+        }
+        ui.label(label);
+    });
+}
+
+// -----------------------------------------------------------------------
+// Codesign helpers
+// -----------------------------------------------------------------------
+
+/// Extract the Team ID (OU field) from the certificate matching the given
+/// identity via `security find-certificate`.  The string passed by the
+/// caller looks like `"Apple Development: name (MISCDIG)"` — the parenthesized
+/// part is just a suffix, not the real Team ID.  Query the actual X.509
+/// Subject to get the OU value.
+fn extract_team_id(identity: &str) -> Option<String> {
+    use std::process::Command;
+
+    let output = Command::new("security")
+        .args(["find-certificate", "-c", identity, "-p"])
+        .output()
+        .ok()?;
+    let pem = String::from_utf8_lossy(&output.stdout);
+    if pem.is_empty() {
+        return None;
+    }
+
+    let cert_output = Command::new("openssl")
+        .args(["x509", "-subject", "-noout"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .ok()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child.stdin.take()?.write_all(pem.as_bytes()).ok()?;
+            child.wait_with_output().ok()
+        })?;
+
+    let subject = String::from_utf8_lossy(&cert_output.stdout);
+    // "subject=UID=…, CN=Apple Development: name (…), OU=PBGCKVANB7, …"
+    subject
+        .split(',')
+        .find_map(|part| {
+            let trimmed = part.trim();
+            trimmed
+                .strip_prefix("OU=")
+                .or_else(|| trimmed.strip_prefix("OU = "))
+        })
+        .map(|ou| ou.to_string())
+}
+
+fn find_apple_development_identity() -> Option<String> {
+    use std::process::Command;
+    let output = Command::new("security")
+        .args(["find-identity", "-v", "-p", "codesigning"])
+        .output()
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("\"Apple Development:") {
+            if let Some(start) = trimmed.find('\"') {
+                let rest = &trimmed[start + 1..];
+                if let Some(end) = rest.find('\"') {
+                    return Some(rest[..end].to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn binary_has_keychain_entitlement() -> bool {
+    use std::process::Command;
+    // Walk up from the current executable to find the nearest .app
+    // bundle.  When running from inside a .app, `current_exe()` is
+    // `…/Contents/MacOS/<name>`; walk up ancestors looking for the
+    // directory whose extension is `.app`.  Fall back to the bare
+    // binary's sibling `keestart.app`.
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let app = exe
+        .ancestors()
+        .find(|a| a.extension().is_some_and(|e| e == "app") && a.is_dir())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| exe.parent().unwrap_or(Path::new(".")).join("keestart.app"));
+    if !app.is_dir() {
+        return false;
+    }
+    let Ok(output) = Command::new("codesign")
+        .args(["-d", "--entitlements", "-"])
+        .arg(&app)
+        .output()
+    else {
+        return false;
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout.contains("keychain-access-groups")
+}
+
+fn find_keestart_provisioning_profile_name() -> Option<String> {
+    use std::process::Command;
+
+    let home_dir = std::env::var("HOME").unwrap_or_default();
+    let home = std::path::Path::new(&home_dir);
+    let dirs = [
+        home.join("Library/MobileDevice/Provisioning Profiles"),
+        home.join("Library/Developer/Xcode/UserData/Provisioning Profiles"),
+    ];
+    for dir in &dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if ext != "mobileprovision" && ext != "provisionprofile" {
+                continue;
+            }
+            let Ok(output) = Command::new("security")
+                .args(["cms", "-D", "-i"])
+                .arg(&path)
+                .output()
+            else {
+                continue;
+            };
+            let xml = String::from_utf8_lossy(&output.stdout);
+            if xml.contains("org.keestart.keestart") {
+                return entry.file_name().to_str().map(|s| s.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Wrap a standalone Mach-O binary in a minimal `.app` bundle with an
+/// embedded provisioning profile so macOS AMFI will honour restricted
+/// entitlements (like `keychain-access-groups`).  Returns the path to the
+/// signed `.app` bundle.
+///
+/// See Apple TN3125 and "Signing a daemon with a restricted entitlement".
+fn wrap_and_sign_binary(
+    exe: &Path,
+    app_name: &str,
+    identity: &str,
+    team_id: &str,
+    profile_path: &Path,
+) -> Result<PathBuf, String> {
+    use std::io::Write;
+    use std::process::Command;
+
+    let exe_parent = exe.parent().unwrap_or_else(|| Path::new("."));
+    let bundle_id = "org.keestart.keestart";
+    let app_dir = exe_parent.join(format!("{app_name}.app"));
+    let macos_dir = app_dir.join("Contents/MacOS");
+    let _ = std::fs::remove_dir_all(&app_dir);
+    std::fs::create_dir_all(&macos_dir)
+        .map_err(|e| format!("could not create {app_name}.app/Contents/MacOS: {e}"))?;
+
+    // Info.plist
+    let plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+         \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+             <key>CFBundleExecutable</key>\n\
+             <string>{app_name}</string>\n\
+             <key>CFBundleIdentifier</key>\n\
+             <string>{bundle_id}</string>\n\
+             <key>CFBundleInfoDictionaryVersion</key>\n\
+             <string>6.0</string>\n\
+             <key>CFBundleName</key>\n\
+             <string>KeeStart{open_suffix}</string>\n\
+             <key>CFBundlePackageType</key>\n\
+             <string>APPL</string>\n\
+             <key>CFBundleShortVersionString</key>\n\
+             <string>0.1</string>\n\
+             <key>CFBundleVersion</key>\n\
+             <string>1</string>\n\
+         </dict>\n\
+         </plist>\n",
+        open_suffix = if app_name == "keestart-open" {
+            " Open"
+        } else {
+            ""
+        },
+    );
+    let plist_path = app_dir.join("Contents/Info.plist");
+    std::fs::write(&plist_path, plist.as_bytes())
+        .map_err(|e| format!("could not write Info.plist: {e}"))?;
+
+    // Copy the binary into MacOS/.  A symlink would prevent `codesign
+    // --deep` from signing the binary itself, leaving it without the
+    // embedded entitlements.
+    let dest_exe = macos_dir.join(app_name);
+    std::fs::copy(exe, &dest_exe).map_err(|e| format!("could not copy binary into bundle: {e}"))?;
+
+    // Embed provisioning profile.
+    let embed_path = app_dir.join("Contents/embedded.provisionprofile");
+    std::fs::copy(profile_path, &embed_path)
+        .map_err(|e| format!("could not embed provisioning profile: {e}"))?;
+
+    // Entitlements plist (temporary file beside the bundle).
+    // The macOS provisioning profile uses the key `com.apple.application-identifier`,
+    // which differs from the iOS `application-identifier`.
+    let entitlements_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+         \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+             <key>com.apple.application-identifier</key>\n\
+             <string>{team_id}.{bundle_id}</string>\n\
+             <key>keychain-access-groups</key>\n\
+             <array>\n\
+                 <string>{team_id}.{bundle_id}</string>\n\
+             </array>\n\
+         </dict>\n\
+         </plist>\n"
+    );
+    let ent_path = exe_parent.join("keestart-entitlements.plist");
+    let mut file = std::fs::File::create(&ent_path)
+        .map_err(|e| format!("could not create entitlements file: {e}"))?;
+    file.write_all(entitlements_xml.as_bytes())
+        .map_err(|e| format!("could not write entitlements file: {e}"))?;
+    drop(file);
+
+    // Sign the bundle with --deep to pick up the MacOS/ binary.
+    let status = Command::new("codesign")
+        .args(["--force", "--deep", "--entitlements"])
+        .arg(&ent_path)
+        .args(["--identifier", bundle_id])
+        .args(["--sign", identity])
+        .arg(&app_dir)
+        .status()
+        .map_err(|e| format!("could not run codesign: {e}"))?;
+
+    let _ = std::fs::remove_file(&ent_path);
+
+    if !status.success() {
+        return Err(format!("codesign exited with {status}"));
+    }
+    Ok(app_dir)
+}
+
+/// Return the absolute path to the KeeStart provisioning profile.
+fn find_profile_path() -> Option<PathBuf> {
+    use std::process::Command;
+
+    let home_dir = std::env::var("HOME").unwrap_or_default();
+    let home = std::path::Path::new(&home_dir);
+    let dirs = [
+        home.join("Library/MobileDevice/Provisioning Profiles"),
+        home.join("Library/Developer/Xcode/UserData/Provisioning Profiles"),
+    ];
+    for dir in &dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if ext != "mobileprovision" && ext != "provisionprofile" {
+                continue;
+            }
+            let Ok(output) = Command::new("security")
+                .args(["cms", "-D", "-i"])
+                .arg(&path)
+                .output()
+            else {
+                continue;
+            };
+            let xml = String::from_utf8_lossy(&output.stdout);
+            if xml.contains("org.keestart.keestart") {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn sign_binaries(identity: &str, team_id: &str) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let open_exe = keestart_open_exe_path().ok_or_else(|| "keestart-open not found".to_string())?;
+    let profile_path =
+        find_profile_path().ok_or_else(|| "no provisioning profile found".to_string())?;
+
+    let keestart_app = wrap_and_sign_binary(&exe, "keestart", identity, team_id, &profile_path)?;
+    let _open_app =
+        wrap_and_sign_binary(&open_exe, "keestart-open", identity, team_id, &profile_path)?;
+
+    eprintln!("Signed: {}", keestart_app.display());
+
+    // Auto-reroute to the freshly-signed .app bundle.
+    reroute_to_app(&keestart_app);
+    Ok(())
+}
+
 fn remove_file_if_exists(path: &Path) -> Result<(), String> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -1560,8 +2057,27 @@ fn remove_file_if_exists(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Return the path to `keestart-open`, accounting for macOS `.app`
+/// bundle nesting (`Contents/MacOS/` → walk up two levels to the build
+/// output directory) and bare-binary layout.
 fn keestart_open_exe_path() -> Option<PathBuf> {
-    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let exe = std::env::current_exe().ok()?;
+    let mut dir = exe.parent()?.to_path_buf();
+
+    // If we're inside a .app bundle, walk up to the build output dir.
+    #[cfg(target_os = "macos")]
+    {
+        if dir.file_name().is_some_and(|n| n == "MacOS") {
+            if let Some(p) = dir
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+            {
+                dir = p.to_path_buf();
+            }
+        }
+    }
+
     #[cfg(target_os = "windows")]
     let name = "keestart-open.exe";
     #[cfg(not(target_os = "windows"))]
@@ -1569,3 +2085,20 @@ fn keestart_open_exe_path() -> Option<PathBuf> {
     let candidate = dir.join(name);
     candidate.is_file().then_some(candidate)
 }
+
+/// Replace the current process with the binary inside `keestart.app`.
+#[cfg(target_os = "macos")]
+fn reroute_to_app(app_dir: &Path) {
+    use std::os::unix::process::CommandExt;
+    let app_binary = app_dir.join("Contents/MacOS/keestart");
+    if app_binary.is_file() {
+        let err = std::process::Command::new(&app_binary)
+            .args(std::env::args().skip(1))
+            .exec();
+        eprintln!("keestart: could not exec keestart.app: {err}");
+        // exec() only returns on error — fall through gracefully.
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn reroute_to_app(_app_dir: &Path) {}

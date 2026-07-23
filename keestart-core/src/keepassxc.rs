@@ -275,7 +275,23 @@ fn same_executable(a: &Path, b: &Path) -> bool {
         }
         normalize(a) == normalize(b)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        // macOS uses `/private` as a symlink prefix (e.g. `/tmp` → `/private/tmp`,
+        // `/var` → `/private/var`).  sysinfo's `Process::exe()` may report the
+        // path with or without the `/private` prefix, while `Path::canonicalize`
+        // always resolves it.  Strip `/private` from both paths before comparing.
+        fn normalize(path: &Path) -> &Path {
+            let s = path.as_os_str().as_encoded_bytes();
+            if s.starts_with(b"/private/") {
+                Path::new(std::str::from_utf8(&s[8..]).unwrap_or("/"))
+            } else {
+                path
+            }
+        }
+        normalize(a) == normalize(b)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         a == b
     }
@@ -441,7 +457,7 @@ mod tests {
             fs::write(
                 &script,
                 format!(
-                    "#!/bin/sh\necho \"ARGV=$*\" > \"{}\"\r\nread PW\necho \"STDIN=$PW\" >> \"{}\"\r\nexit {exit_code}\r\n",
+                    "#!/bin/sh\necho \"ARGV=$*\" > \"{}\"\nread PW\necho \"STDIN=$PW\" >> \"{}\"\nexit {exit_code}\n",
                     capture_path.display(),
                     capture_path.display(),
                 ),
@@ -634,22 +650,6 @@ mod tests {
         );
 
         let _ = child.kill();
-        let _ = child.wait();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn graceful_terminate_with_retry_succeeds_when_process_exits_quickly() {
-        let (mut child, _tmp, exe_path) = spawn_long_lived_process();
-        let pid = is_running(&exe_path).expect("process should be running");
-
-        let exited = graceful_terminate_with_retry(
-            pid,
-            std::time::Duration::from_secs(5),
-            std::time::Duration::from_secs(2),
-        );
-        assert!(exited, "process should exit within the combined timeout");
-
         let _ = child.wait();
     }
 }

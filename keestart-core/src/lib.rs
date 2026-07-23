@@ -18,5 +18,13 @@ pub mod pwgen;
 pub mod secret;
 pub mod workdir;
 
+// The Windows Hello backend necessarily uses `unsafe` for its platform FFI
+// calls (AllowSetForegroundWindow et al.). It scopes `#[allow(unsafe_code)]`
+// to the smallest possible function-level granularity with safety justifications;
+// the crate-level `#![deny]` is intentionally relaxed nowhere else.
+// The macOS Secure Enclave backend uses only safe wrappers (security-framework v3).
+#[cfg(target_os = "macos")]
+pub mod mac_secure_enclave;
 #[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
 pub mod windows_hello;

@@ -191,6 +191,23 @@ pub trait Protector {
     /// # Errors
     /// Returns [`ProtectorError::Backend`] on a platform API failure.
     fn delete(&self, key_id: &str) -> Result<(), ProtectorError>;
+
+    /// Whether the hardware-backed key is persistently stored (survives
+    /// process restarts) or only in-memory for the current session.
+    ///
+    /// Session-only keys (e.g. macOS SEP without codesigning entitlements)
+    /// work within the GUI process but cannot be used by `keestart-open` at
+    /// login. The GUI uses this to show a yellow warning instead of green.
+    fn is_persistent(&self) -> bool {
+        true // Most backends are persistent by default
+    }
+
+    /// Trigger the persistence probe early, so [`is_persistent`] returns
+    /// the correct value before any `provision`/`wrap`/`unwrap` call.
+    ///
+    /// Called once at app startup. Default is a no-op; macOS overrides this
+    /// to try a DataProtectionKeychain probe key.
+    fn ensure_persistence_known(&self) {}
 }
 
 #[cfg(test)]
