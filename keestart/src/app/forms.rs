@@ -24,45 +24,62 @@ fn notify(kind: NotificationKind) -> Notification {
     }
 }
 
+/// Form state for adding a new main-database entry.
+///
+/// All fields are strings because they're bound to egui `TextEdit` widgets.
+/// The `password` field is zeroized on drop to prevent lingering in memory.
+#[derive(Default)]
 pub struct AddForm {
+    /// Friendly name for this database entry (displayed in the entry list).
     pub title: String,
+    /// Absolute path to the `.kdbx` file.
     pub main_db_path: String,
+    /// Optional absolute path to a keyfile.
     pub keyfile_path: String,
+    /// The database password (never logged, zeroized on drop).
     pub password: String,
+    /// Whether the password field is currently visible (eye icon pressed).
     pub show_password: bool,
+    /// Inline validation error to show below the form fields.
     pub error: Option<String>,
 }
 
-impl AddForm {
-    pub fn new() -> Self {
-        Self {
-            title: String::new(),
-            main_db_path: String::new(),
-            keyfile_path: String::new(),
-            password: String::new(),
-            show_password: false,
-            error: None,
-        }
-    }
-}
-
+/// Zeroize the password when the form is dropped (e.g. when the user cancels
+/// or the form is replaced). Prevents the password from lingering in memory.
 impl Drop for AddForm {
     fn drop(&mut self) {
         self.password.zeroize();
     }
 }
 
+/// Form state for modifying an existing main-database entry.
+///
+/// Similar to `AddForm` but includes the entry's UUID so we know which
+/// entry to update. The `password` field starts empty — if left empty on
+/// submit, the existing password is kept.
 pub struct ModifyForm {
+    /// The UUID of the entry being modified (immutable).
     pub id: Uuid,
+    /// Friendly name for this database entry.
     pub title: String,
+    /// Absolute path to the `.kdbx` file.
     pub main_db_path: String,
+    /// Optional absolute path to a keyfile.
     pub keyfile_path: String,
+    /// New password (empty = keep existing). Zeroized on drop.
     pub password: String,
+    /// Whether the password field is currently visible.
     pub show_password: bool,
+    /// Inline validation error to show below the form fields.
     pub error: Option<String>,
 }
 
 impl ModifyForm {
+    /// Create a modify form pre-populated from an existing entry.
+    ///
+    /// The password field starts empty — if the user doesn't type anything,
+    /// the existing password is retained. Paths are displayed without the
+    /// `\\?\` Windows extended-length prefix.
     pub fn from_entry(entry: &EntrySummary) -> Self {
         Self {
             id: entry.id,
@@ -73,6 +90,8 @@ impl ModifyForm {
                 .as_deref()
                 .map(display_path)
                 .unwrap_or_default(),
+            // Password is NOT populated from the store — user must re-type
+            // or leave empty to keep the current password.
             password: String::new(),
             show_password: false,
             error: None,
@@ -80,12 +99,18 @@ impl ModifyForm {
     }
 }
 
+/// Zeroize the password when the modify form is dropped.
 impl Drop for ModifyForm {
     fn drop(&mut self) {
         self.password.zeroize();
     }
 }
 
+/// Render the "Add a main database" form.
+///
+/// Shows fields for title, main-DB path (with Browse), optional keyfile
+/// (with Browse), and password (with eye reveal). On "Add", verifies the
+/// credentials against the real .kdbx file before storing them.
 #[allow(clippy::too_many_arguments)]
 pub fn render_add_form(
     ui: &mut egui::Ui,
@@ -101,15 +126,20 @@ pub fn render_add_form(
         return;
     };
     let mut close = false;
+
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_min_width(400.0);
         ui.label(egui::RichText::new("Add a main database").strong());
+
+        // ── Title field ─────────────────────────────────────────────
         ui.horizontal(|ui| {
             ui.label("Title:");
             let _tb = ui
                 .text_edit_singleline(&mut form.title)
                 .on_hover_text("A friendly name for this database entry.");
         });
+
+        // ── Main database path with Browse button ──────────────────
         ui.horizontal(|ui| {
             ui.label("Main database path:");
             let _tb = ui
@@ -128,6 +158,8 @@ pub fn render_add_form(
                 }
             }
         });
+
+        // ── Optional keyfile path with Browse button ────────────────
         ui.horizontal(|ui| {
             ui.label("Keyfile (optional):");
             let _tb = ui
@@ -139,20 +171,28 @@ pub fn render_add_form(
                 }
             }
         });
+
+        // ── Password field with eye-reveal toggle ───────────────────
         ui.horizontal(|ui| {
             ui.label("Password:");
             let _pw = ui
                 .add(egui::TextEdit::singleline(&mut form.password).password(!form.show_password))
                 .on_hover_text("The database password (leave empty for keyfile-only databases).");
+            // Eye emoji button: hold to reveal the password text.
             let eye = ui
                 .add(egui::Button::new("\u{1F441}"))
                 .on_hover_text("Hold to reveal the typed password.");
             form.show_password = eye.is_pointer_button_down_on();
         });
+
+        // ── Inline validation error ──────────────────────────────────
         if let Some(err) = &form.error {
             ui.colored_label(COLOR_ERROR, err.as_str());
         }
+
+        // ── Submit / Cancel buttons ──────────────────────────────────
         ui.horizontal(|ui| {
+            // Disable "Add" until KeePassXC has been detected.
             let can_submit = keepassxc_path.is_some();
             if !can_submit {
                 ui.colored_label(COLOR_ERROR, "detect keepassxc first");
@@ -179,11 +219,18 @@ pub fn render_add_form(
             }
         });
     });
+
+    // Close the form after successful submission or cancel.
     if close {
         *add_form = None;
     }
 }
 
+/// Handle the actual submit logic for the Add form.
+///
+/// Trims fields, verifies the database credentials via
+/// `verify_main_db_credentials`, creates the protector key and sealed blob
+/// if this is the first entry, then adds the entry to the store and persists.
 fn submit_add_form(
     protector: &dyn Protector,
     workdir: &Workdir,
@@ -191,6 +238,7 @@ fn submit_add_form(
     unlocked: &mut Option<UnlockedState>,
     form: &AddForm,
 ) -> Result<Uuid, String> {
+    // ── Validate + trim fields ──────────────────────────────────────
     let title = form.title.trim();
     if title.is_empty() {
         return Err("title is required".to_string());
@@ -204,15 +252,22 @@ fn submit_add_form(
     let keyfile_path = (!keyfile_trimmed.is_empty()).then(|| PathBuf::from(keyfile_trimmed));
     let password = SecretString::from(form.password.clone());
 
+    // ── Verify the database credentials actually work ───────────────
+    // This opens the .kdbx file with the provided password/keyfile to
+    // confirm the credentials are correct BEFORE storing them.
     kdbx::verify_main_db_credentials(&main_db_path, keyfile_path.as_deref(), &password)
         .map_err(|e| format!("could not open the main database with these credentials: {e}"))?;
 
+    // ── If this is the first entry, create the protector + store ────
     if unlocked.is_none() {
         workdir.ensure_created().map_err(|e| e.to_string())?;
+        // Generate a fresh 256-bit master secret from the OS CSPRNG.
         let master_secret = pwgen::generate_master_secret().map_err(|e| e.to_string())?;
+        // Wrap (encrypt) it with the hardware-backed protector.
         let sealed = protector
             .wrap(keestart_core::protector::KEY_ID, &master_secret)
             .map_err(|e| e.to_string())?;
+        // Persist the sealed blob to disk.
         workdir
             .write_sealed_blob(&sealed.to_bytes())
             .map_err(|e| e.to_string())?;
@@ -221,24 +276,35 @@ fn submit_add_form(
             master_secret,
         });
     }
+
+    // ── Add the entry to the in-memory store ──────────────────────
     let state = unlocked.as_mut().expect("just ensured Some above");
     state.store.set_keepassxc_path(keepassxc_path);
     let new_id = state
         .store
         .add_entry(title, &main_db_path, keyfile_path.as_deref(), &password)
         .map_err(|e| e.to_string())?;
+
+    // ── Persist the store to disk ──────────────────────────────────
     workdir
         .write_store(
             &state.store,
             &master_secret_to_password(&state.master_secret),
         )
         .map_err(|e| e.to_string())?;
+
+    // ── Best-effort: enable autostart on first entry ───────────────
     if let Some(exe) = keestart_open_exe_path() {
         let _ = autostart::register(&exe);
     }
     Ok(new_id)
 }
 
+/// Render the "Modify entry" form (pre-populated from an existing entry).
+///
+/// Same field layout as the Add form but with the title/path pre-filled
+/// from the selected entry. The password field starts empty — if left
+/// empty on "Save", the existing password is retained.
 pub fn render_modify_form(
     ui: &mut egui::Ui,
     workdir: &Workdir,
@@ -251,13 +317,18 @@ pub fn render_modify_form(
         return;
     };
     let mut close = false;
+
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_min_width(400.0);
         ui.label(egui::RichText::new("Modify entry").strong());
+
+        // ── Title (pre-filled from existing entry) ──────────────────
         ui.horizontal(|ui| {
             ui.label("Title:");
             ui.text_edit_singleline(&mut form.title);
         });
+
+        // ── Main database path with Browse ──────────────────────────
         ui.horizontal(|ui| {
             ui.label("Main database path:");
             ui.text_edit_singleline(&mut form.main_db_path);
@@ -270,6 +341,8 @@ pub fn render_modify_form(
                 }
             }
         });
+
+        // ── Keyfile path with Browse ─────────────────────────────────
         ui.horizontal(|ui| {
             ui.label("Keyfile (optional):");
             ui.text_edit_singleline(&mut form.keyfile_path);
@@ -279,6 +352,8 @@ pub fn render_modify_form(
                 }
             }
         });
+
+        // ── New password (empty = keep existing) ────────────────────
         ui.horizontal(|ui| {
             ui.label("New password:");
             ui.add(egui::TextEdit::singleline(&mut form.password).password(!form.show_password));
@@ -288,12 +363,17 @@ pub fn render_modify_form(
             form.show_password = eye.is_pointer_button_down_on();
             ui.small("leave empty to keep current");
         });
+
+        // ── Inline validation error ──────────────────────────────────
         if let Some(err) = &form.error {
             ui.colored_label(COLOR_ERROR, err.as_str());
         }
+
+        // ── Save / Cancel buttons ────────────────────────────────────
         ui.horizontal(|ui| {
             let save = ui.button("Save").on_hover_text("Verify and save changes.");
             if save.clicked() {
+                // Verify the (potentially updated) credentials before saving.
                 match submit_modify_form(workdir, unlocked, form) {
                     Ok(title) => {
                         notifications.push(notify(NotificationKind::Success(format!(
@@ -310,16 +390,23 @@ pub fn render_modify_form(
             }
         });
     });
+
     if close {
         *modify_form = None;
     }
 }
 
+/// Handle the actual submit logic for the Modify form.
+///
+/// Similar to `submit_add_form` but operates on an existing entry. If the
+/// password field was left empty, the existing password is retrieved from
+/// the store and reused. Otherwise the new password replaces it.
 fn submit_modify_form(
     workdir: &Workdir,
     unlocked: &mut Option<UnlockedState>,
     form: &ModifyForm,
 ) -> Result<String, String> {
+    // ── Validate + trim fields ──────────────────────────────────────
     let title = form.title.trim();
     if title.is_empty() {
         return Err("title is required".to_string());
@@ -332,9 +419,13 @@ fn submit_modify_form(
     let keyfile_trimmed = form.keyfile_path.trim();
     let keyfile_path = (!keyfile_trimmed.is_empty()).then(|| PathBuf::from(keyfile_trimmed));
 
+    // ── Get the store (must be unlocked) ───────────────────────────
     let state = unlocked
         .as_mut()
         .ok_or_else(|| "no store loaded".to_string())?;
+
+    // ── Resolve password: reuse existing or use new ────────────────
+    // If the user left the password field empty, keep the current one.
     let password = if form.password.is_empty() {
         state
             .store
@@ -344,9 +435,11 @@ fn submit_modify_form(
         SecretString::from(form.password.clone())
     };
 
+    // ── Verify the (potentially new) credentials ───────────────────
     kdbx::verify_main_db_credentials(&main_db_path, keyfile_path.as_deref(), &password)
         .map_err(|e| format!("could not open the main database with these credentials: {e}"))?;
 
+    // ── Update the entry in the in-memory store ────────────────────
     state
         .store
         .update_entry(
@@ -357,11 +450,14 @@ fn submit_modify_form(
             &password,
         )
         .map_err(|e| e.to_string())?;
+
+    // ── Persist the updated store to disk ──────────────────────────
     workdir
         .write_store(
             &state.store,
             &master_secret_to_password(&state.master_secret),
         )
         .map_err(|e| e.to_string())?;
+
     Ok(title.to_string())
 }

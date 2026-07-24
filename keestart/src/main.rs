@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 use std::io::Write as _;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use keestart_core::handover;
@@ -31,12 +32,15 @@ mod macos_cert;
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
-    // --open mode: login launcher (replaces former keestart-open binary).
+    // ── Dispatch: --open mode vs GUI mode ────────────────────────────
     if args.iter().any(|a| a == "--open") {
+        // --open mode: one-shot login launcher (non-interactive).
+        // Runs `keestart --open` at login via autostart — unwraps the
+        // sealed secret, opens the private store, spawns KeePassXC, exits.
         #[cfg(target_os = "macos")]
         {
-            // Certificate check + auto-renew + re-exec if needed.
-            // The login path must be signed to access the SEP key.
+            // On macOS, check certificate + auto-renew BEFORE running the
+            // login flow. The SEP key requires a valid code signature.
             let cert_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 macos_cert::check_and_renew_if_needed(&args);
             }));
@@ -50,27 +54,33 @@ fn main() -> eframe::Result<()> {
         std::process::exit(0);
     }
 
+    // ── GUI mode ─────────────────────────────────────────────────────
     #[cfg(target_os = "macos")]
     {
-        // Certificate check + auto-renew + re-exec if needed.
-        // Must run on the main thread because reexec_self() calls exec()
-        // which replaces the entire process.
+        // Certificate check runs BEFORE the GUI so we can re-exec into
+        // the signed .app bundle if needed. Must run on the main thread
+        // because exec() replaces the entire process.
         let cert_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             macos_cert::check_and_renew_if_needed(&args);
         }));
         if let Err(panic) = cert_result {
             eprintln!("keestart: certificate check panicked: {panic:?}");
         }
-        // Auto-reroute to a signed .app bundle if one exists next to
-        // the bare binary.
+        // If we're running from a bare binary next to a signed .app,
+        // exec the .app's binary instead.
         reroute_to_signed_app_if_available();
     }
 
-    // Launch the egui/eframe GUI window.
+    // ── Load icon from embedded PNG (all platforms) ──────────────────
+    // `build.rs` copies a 512×512 PNG into keestart/ at compile time.
+    let icon = load_app_icon();
+
+    // ── Launch the egui/eframe GUI window ────────────────────────────
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([560.0, 420.0])
-            .with_min_inner_size([480.0, 360.0]),
+            .with_min_inner_size([480.0, 360.0])
+            .with_icon(icon),
         ..Default::default()
     };
     eframe::run_native(
@@ -227,4 +237,32 @@ fn reroute_to_signed_app_if_available() {
         std::process::exit(1);
     }
     // No signed app bundle found — proceed with the current binary (session-only).
+}
+
+/// Load the app icon from the embedded KeeStartLogo.png.
+///
+/// Returns an [`Arc`]`<IconData>` suitable for eframe's
+/// `ViewportBuilder::with_icon`, falling back to a 1×1 transparent
+/// icon if the embedded PNG cannot be decoded.
+fn load_app_icon() -> Arc<egui::IconData> {
+    const PNG: &[u8] = std::include_bytes!("../KeeStartLogo.png");
+    match image::load_from_memory(PNG) {
+        Ok(img) => {
+            let rgba = img.to_rgba8();
+            let (width, height) = rgba.dimensions();
+            Arc::new(egui::IconData {
+                rgba: rgba.into_raw(),
+                width,
+                height,
+            })
+        }
+        Err(e) => {
+            eprintln!("keestart: failed to decode icon: {e}");
+            Arc::new(egui::IconData {
+                rgba: vec![0, 0, 0, 0],
+                width: 1,
+                height: 1,
+            })
+        }
+    }
 }

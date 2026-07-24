@@ -14,13 +14,19 @@ path = "src/main.rs"
 [dependencies]
 eframe = "0.35.0"
 egui = "0.35.0"
+image = { version = "0.25", default-features = false, features = ["png"] }
 keestart-core = { path = "../keestart-core" }
 rfd = "0.17.2"
 uuid = "1.24.0"
 zeroize = "1.9.0"
 
+[build-dependencies]
+icns = "0.4"
+ico = "0.5"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
 [package.metadata.bundle]
 name = "keestart"
 identifier = "org.keestart.keestart"
-icon = []
+icon = ["KeeStartLogo.icns", "KeeStartLogo.ico", "KeeStartLogo.png"]
 # Xcode project is copied into the .app by post_build.rs via ditto.

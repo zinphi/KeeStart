@@ -18,11 +18,19 @@ fn notify(kind: NotificationKind) -> Notification {
     }
 }
 
-/// Render the inline "Confirm remove" warning (orange).
+/// Render the inline "Confirm remove" warning (orange) when the user
+/// clicks "Remove" on an entry in the entry list.
+///
+/// Shows the entry title and two buttons: "Confirm remove" and "Cancel".
+/// On confirm, removes the entry from the in-memory store and persists
+/// the updated store to disk.
 pub fn render_confirm_remove(ui: &mut egui::Ui, workdir: &Workdir, main: &mut MainScreen) {
+    // Only render when a removal target is set.
     let Some(target) = main.confirm_remove_target else {
         return;
     };
+
+    // Look up the entry title for the warning message.
     let title = main
         .unlocked
         .as_ref()
@@ -30,6 +38,7 @@ pub fn render_confirm_remove(ui: &mut egui::Ui, workdir: &Workdir, main: &mut Ma
         .map(|e| e.title)
         .unwrap_or_default();
 
+    // Orange warning label with the entry name.
     ui.colored_label(
         COLOR_WARNING,
         format!("Remove '{title}'? This cannot be undone."),
@@ -39,16 +48,21 @@ pub fn render_confirm_remove(ui: &mut egui::Ui, workdir: &Workdir, main: &mut Ma
             .button("Confirm remove")
             .on_hover_text("Permanently delete this entry from the store.");
         if confirm.clicked() {
+            // Clear the confirmation target first — we're handling it now.
             main.confirm_remove_target = None;
+
+            // Use a closure to scope the mutable borrow of main.unlocked.
             let result = (|| -> Result<(), String> {
                 let state = main
                     .unlocked
                     .as_mut()
                     .ok_or_else(|| "no store loaded".to_string())?;
+                // Remove the entry from the in-memory store.
                 state
                     .store
                     .remove_entry(target)
                     .map_err(|e| e.to_string())?;
+                // Immediately persist the updated store to disk.
                 workdir
                     .write_store(
                         &state.store,
@@ -56,6 +70,7 @@ pub fn render_confirm_remove(ui: &mut egui::Ui, workdir: &Workdir, main: &mut Ma
                     )
                     .map_err(|e| e.to_string())
             })();
+
             match result {
                 Ok(()) => {
                     main.notifications
@@ -75,15 +90,22 @@ pub fn render_confirm_remove(ui: &mut egui::Ui, workdir: &Workdir, main: &mut Ma
     });
 }
 
-/// Render the inline "Confirm switch" warning (orange).
+/// Render the inline "Confirm switch" warning (orange) when KeePassXC is
+/// already running and the user selects a different database to open.
+///
+/// Warns the user to save changes before closing the running instance.
+/// On "Continue", clears the pending switch and starts the switch flow.
 pub fn render_confirm_switch(ui: &mut egui::Ui, workdir: &Workdir, main: &mut MainScreen) {
     let Some(target) = main.pending_switch else {
         return;
     };
     let Some(state) = &main.unlocked else {
+        // Store not open — can't switch, clear the pending request.
         main.pending_switch = None;
         return;
     };
+
+    // Resolve the entry title for display.
     let title = state
         .store
         .entries()
@@ -91,6 +113,7 @@ pub fn render_confirm_switch(ui: &mut egui::Ui, workdir: &Workdir, main: &mut Ma
         .map(|e| e.title)
         .unwrap_or_default();
 
+    // Orange warning: closing KeePassXC means losing unsaved work.
     ui.colored_label(
         COLOR_WARNING,
         format!("Switching to '{title}' will close the running KeePassXC. Save changes first."),
@@ -101,6 +124,7 @@ pub fn render_confirm_switch(ui: &mut egui::Ui, workdir: &Workdir, main: &mut Ma
             .on_hover_text("Close KeePassXC and open the selected entry.");
         if cont.clicked() {
             main.pending_switch = None;
+            // The switch flow: lock → close old process → spawn new one.
             switch::begin_switch(workdir, main, target);
         }
         let cancel = ui
@@ -112,7 +136,18 @@ pub fn render_confirm_switch(ui: &mut egui::Ui, workdir: &Workdir, main: &mut Ma
     });
 }
 
-/// Render the "Reset all" section and confirmation dialog.
+/// Render the "Reset all" button and inline confirmation dialog.
+///
+/// Shows at the bottom of the main management screen. When clicked,
+/// expands to a detailed warning about what will be deleted and requires
+/// a second confirmation ("Reset all" again) to actually execute.
+///
+/// The reset deletes:
+/// - The private store (all registered database credentials)
+/// - The hardware-protected master secret and Protector key
+/// - The autostart registration
+///
+/// User's KeePassXC `.kdbx` files on disk are NEVER touched.
 pub fn render_confirm_reset(
     ui: &mut egui::Ui,
     protector: &dyn Protector,
@@ -120,16 +155,21 @@ pub fn render_confirm_reset(
     main: &mut MainScreen,
 ) {
     ui.separator();
+
+    // Step 1: Show the "Reset all" button (always visible).
     let reset = ui
         .button("\u{26A0}\u{FE0F} Reset all")
         .on_hover_text("Delete ALL locally stored secrets. Your .kdbx files are NOT touched.");
     if reset.clicked() {
         main.confirm_reset = true;
     }
+
+    // Step 2: If not confirmed yet, stop here.
     if !main.confirm_reset {
         return;
     }
 
+    // Step 3: Show the detailed warning with a second confirmation.
     ui.colored_label(
         COLOR_WARNING,
         "This deletes ALL secrets KeeStart stores locally on this device:",
@@ -147,8 +187,11 @@ pub fn render_confirm_reset(
             .on_hover_text("Irreversibly delete all KeeStart data.");
         if confirm.clicked() {
             main.confirm_reset = false;
+            // perform_reset_all handles deregistering autostart, deleting the
+            // protector key, and removing store/sealed files.
             match perform_reset_all(protector, workdir) {
                 Ok(()) => {
+                    // Reset to first-run state: user will see the Initialize screen.
                     *main = MainScreen::first_run();
                 }
                 Err(e) => {

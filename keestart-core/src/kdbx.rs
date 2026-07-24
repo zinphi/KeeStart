@@ -298,23 +298,28 @@ impl Store {
         self.set_custom_data_string(SETTING_TIMEOUT_SECS, secs.to_string());
     }
 
+    /// Read a string value from the KDBX database's custom data (metadata).
+    /// Returns `None` if the key doesn't exist or contains binary data.
     fn get_custom_data_string(&self, key: &str) -> Option<String> {
         match self.db.meta.custom_data.get(key)?.value.as_ref()? {
             CustomDataValue::String(s) => Some(s.clone()),
-            CustomDataValue::Binary(_) => None,
+            CustomDataValue::Binary(_) => None, // Binary values are not used in keestart.
         }
     }
 
+    /// Store a string value in the KDBX database's custom data (metadata).
+    /// Used for settings like keepassxc path, active entry, timeout, and schema version.
     fn set_custom_data_string(&mut self, key: &str, value: String) {
         self.db.meta.custom_data.insert(
             key.to_string(),
             CustomDataItem {
                 value: Some(CustomDataValue::String(value)),
-                last_modification_time: None,
+                last_modification_time: None, // Not needed for keestart's use case.
             },
         );
     }
 
+    /// Remove a key from the KDBX database's custom data (metadata).
     fn clear_custom_data(&mut self, key: &str) {
         self.db.meta.custom_data.remove(key);
     }
@@ -360,6 +365,12 @@ pub fn verify_main_db_credentials(
     Ok(())
 }
 
+/// Convert a path to a lossy UTF-8 string for persistent storage.
+///
+/// Used when storing file paths in KDBX entry fields. The `to_string_lossy()`
+/// conversion handles non-UTF-8 paths gracefully (replacing invalid bytes with
+/// the Unicode replacement character). On all modern systems, paths are UTF-8,
+/// so this is effectively lossless.
 fn path_to_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }

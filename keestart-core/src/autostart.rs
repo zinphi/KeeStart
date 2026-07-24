@@ -56,34 +56,43 @@ mod platform {
     const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     const RUN_VALUE_NAME: &str = "KeeStart";
 
+    /// Write a string value to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+    /// The path is quoted so spaces in the binary path are handled correctly.
     pub(super) fn register(exe_path: &Path) -> Result<(), AutostartError> {
+        // Open (or create) the Windows Run registry key.
         let (key, _disposition) = HKCU
             .create_subkey(RUN_KEY_PATH)
             .map_err(|e| AutostartError::Backend(e.to_string()))?;
         // Quoted so a path containing spaces is launched as a single argument.
         let command = format!("\"{}\"", exe_path.display());
+        // Write the command string under the KeeStart value name.
         key.set_value(RUN_VALUE_NAME, &command)
             .map_err(|e| AutostartError::Backend(e.to_string()))?;
         Ok(())
     }
 
+    /// Delete the registry value. If the key or value doesn't exist, treat it
+    /// as success (idempotent — deregistering twice is a no-op).
     pub(super) fn deregister() -> Result<(), AutostartError> {
         // `open_subkey` only grants read access; deleting a value needs
         // KEY_SET_VALUE explicitly.
         let Ok(key) = HKCU.open_subkey_with_flags(RUN_KEY_PATH, KEY_SET_VALUE) else {
-            return Ok(());
+            return Ok(()); // Key doesn't exist → nothing to deregister.
         };
         match key.delete_value(RUN_VALUE_NAME) {
             Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()), // Already gone.
             Err(e) => Err(AutostartError::Backend(e.to_string())),
         }
     }
 
+    /// Check if the registry value exists under the Run key.
     pub(super) fn is_registered() -> Result<bool, AutostartError> {
+        // If the Run key itself doesn't exist, we're definitely not registered.
         let Ok(key) = HKCU.open_subkey(RUN_KEY_PATH) else {
             return Ok(false);
         };
+        // If the value can be read as a string, we're registered.
         Ok(key.get_value::<String, _>(RUN_VALUE_NAME).is_ok())
     }
 }
@@ -95,6 +104,8 @@ mod platform {
 
     const LABEL: &str = "org.keestart.keestart";
 
+    /// Build the path to the LaunchAgent plist:
+    /// `~/Library/LaunchAgents/org.keestart.keestart.plist`
     fn plist_path() -> Result<PathBuf, AutostartError> {
         let dirs = directories::BaseDirs::new().ok_or(AutostartError::Unresolvable)?;
         Ok(dirs
@@ -104,11 +115,14 @@ mod platform {
             .join(format!("{LABEL}.plist")))
     }
 
+    /// Write a LaunchAgent plist that runs `keestart --open` at login.
     pub(super) fn register(exe_path: &Path) -> Result<(), AutostartError> {
+        // Resolve and ensure the LaunchAgents directory exists.
         let path = plist_path()?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        // Build a standard LaunchAgent plist with RunAtLoad=true.
         let contents = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -127,10 +141,12 @@ mod platform {
 </plist>\n",
             exe_path.display(),
         );
+        // Write the plist file to disk.
         std::fs::write(path, contents)?;
         Ok(())
     }
 
+    /// Remove the LaunchAgent plist. Treats "file not found" as success.
     pub(super) fn deregister() -> Result<(), AutostartError> {
         let path = plist_path()?;
         match std::fs::remove_file(path) {
@@ -140,6 +156,7 @@ mod platform {
         }
     }
 
+    /// Check if the LaunchAgent plist file exists.
     pub(super) fn is_registered() -> Result<bool, AutostartError> {
         Ok(plist_path()?.is_file())
     }
@@ -150,16 +167,21 @@ mod platform {
     use super::AutostartError;
     use std::path::{Path, PathBuf};
 
+    /// Build the path to the XDG autostart desktop entry:
+    /// `~/.config/autostart/keestart.desktop`
     fn desktop_entry_path() -> Result<PathBuf, AutostartError> {
         let dirs = directories::BaseDirs::new().ok_or(AutostartError::Unresolvable)?;
         Ok(dirs.config_dir().join("autostart").join("keestart.desktop"))
     }
 
+    /// Write an XDG Autostart `.desktop` file that launches `keestart` at login.
     pub(super) fn register(exe_path: &Path) -> Result<(), AutostartError> {
+        // Resolve and ensure the autostart directory exists.
         let path = desktop_entry_path()?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        // Build a minimal desktop entry file.
         let contents = format!(
             "[Desktop Entry]\n\
 Type=Application\n\
@@ -168,10 +190,12 @@ Exec={}\n\
 X-GNOME-Autostart-enabled=true\n",
             exe_path.display(),
         );
+        // Write the desktop entry file to disk.
         std::fs::write(path, contents)?;
         Ok(())
     }
 
+    /// Remove the desktop entry file. Treats "file not found" as success.
     pub(super) fn deregister() -> Result<(), AutostartError> {
         let path = desktop_entry_path()?;
         match std::fs::remove_file(path) {
@@ -181,6 +205,7 @@ X-GNOME-Autostart-enabled=true\n",
         }
     }
 
+    /// Check if the desktop entry file exists.
     pub(super) fn is_registered() -> Result<bool, AutostartError> {
         Ok(desktop_entry_path()?.is_file())
     }

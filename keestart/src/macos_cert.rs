@@ -25,6 +25,7 @@ const PROFILE_DIRS: &[&str] = &[
 
 const SIGNING_ERROR_ENV: &str = "KEESTART_SIGNING_ERROR";
 const SIGNING_PERFORMED_ENV: &str = "KEESTART_SIGNING_PERFORMED";
+const SIGNING_INITIAL_ENV: &str = "KEESTART_SIGNING_INITIAL";
 
 /// Append a message to the signing error log, visible in the GUI's Refused
 /// screen. Also logs to stderr for terminal debugging.
@@ -36,7 +37,7 @@ fn log_signing_error(msg: &str) {
     } else {
         format!("{existing}\n{msg}")
     };
-    let _ = std::env::set_var(SIGNING_ERROR_ENV, &new);
+    std::env::set_var(SIGNING_ERROR_ENV, &new);
 }
 
 /// Read and clear the stored signing error. Called by `App::new()` to show
@@ -44,7 +45,7 @@ fn log_signing_error(msg: &str) {
 pub fn take_signing_error() -> Option<String> {
     let val = std::env::var(SIGNING_ERROR_ENV).ok();
     if val.is_some() {
-        let _ = std::env::remove_var(SIGNING_ERROR_ENV);
+        std::env::remove_var(SIGNING_ERROR_ENV);
     }
     val
 }
@@ -55,9 +56,20 @@ pub fn take_signing_error() -> Option<String> {
 pub fn take_signing_performed() -> bool {
     let performed = std::env::var(SIGNING_PERFORMED_ENV).is_ok();
     if performed {
-        let _ = std::env::remove_var(SIGNING_PERFORMED_ENV);
+        std::env::remove_var(SIGNING_PERFORMED_ENV);
     }
     performed
+}
+
+/// Check whether an initial signing (first-time) was performed.
+/// Returns `true` if the `KEESTART_SIGNING_INITIAL` env var is set, and
+/// clears it so it's only reported once.
+pub fn take_signing_initial() -> bool {
+    let initial = std::env::var(SIGNING_INITIAL_ENV).is_ok();
+    if initial {
+        std::env::remove_var(SIGNING_INITIAL_ENV);
+    }
+    initial
 }
 
 /// Get the remaining validity in seconds. Returns the minimum of certificate
@@ -79,6 +91,24 @@ pub fn cert_remaining_secs() -> Option<u64> {
         (None, Some(p)) => Some(p.as_secs()),
         (None, None) => None,
     }
+}
+
+/// Get the certificate remaining validity in seconds.
+pub fn cert_remaining_secs_only() -> Option<u64> {
+    let now = SystemTime::now();
+    find_identity_name()
+        .and_then(|id| cert_expiry(&id))
+        .and_then(|expiry| expiry.duration_since(now).ok())
+        .map(|d| d.as_secs())
+}
+
+/// Get the provisioning profile remaining validity in seconds.
+pub fn profile_remaining_secs_only() -> Option<u64> {
+    let now = SystemTime::now();
+    find_profile_path()
+        .and_then(|path| profile_expiry(&path))
+        .and_then(|expiry| expiry.duration_since(now).ok())
+        .map(|d| d.as_secs())
 }
 
 /// Extract the expiration date from a provisioning profile.
@@ -144,11 +174,19 @@ pub fn check_and_renew_if_needed(args: &[String]) {
         CertStatus::Valid => {
             // Nothing to do — app is properly signed.
         }
-        CertStatus::ExpiringSoon | CertStatus::Missing => {
+        CertStatus::ExpiringSoon => match sign_or_renew(&app) {
+            Ok(true) => {
+                std::env::set_var(SIGNING_PERFORMED_ENV, "1");
+                reexec_into_app(&app, args);
+            }
+            Ok(false) => log_signing_error("Signing returned false (unexpected)"),
+            Err(e) => log_signing_error(&e),
+        },
+        CertStatus::Missing => {
             match sign_or_renew(&app) {
                 Ok(true) => {
-                    // Set env var so the re-execed process knows signing happened.
-                    let _ = std::env::set_var(SIGNING_PERFORMED_ENV, "1");
+                    // Initial signing (not renewal).
+                    std::env::set_var(SIGNING_INITIAL_ENV, "1");
                     // Signing succeeded — re-exec into the signed .app bundle
                     // so the new process has the valid entitlements.
                     reexec_into_app(&app, args);
@@ -236,7 +274,7 @@ fn cert_status(app_path: &Path) -> CertStatus {
     } else if expiry
         .duration_since(now)
         .ok()
-        .map_or(false, |d| d < Duration::from_secs(86400))
+        .is_some_and(|d| d < Duration::from_secs(86400))
     {
         CertStatus::ExpiringSoon // less than 24h left
     } else {
@@ -417,9 +455,9 @@ fn parse_date(s: &str) -> Option<SystemTime> {
 pub fn sign_or_renew(app_path: &Path) -> Result<bool, String> {
     // The Xcode project is at Contents/Resources/keestart/keestart.xcodeproj
     // (the entire macos-support/keestart directory is copied there by post_build.rs).
-    let xcodeproj = app_path.join("Contents/Resources/keestart/keestart.xcodeproj");
+    let xcodeproj = app_path.join("Contents/Resources/KeeStartSign/KeeStartSign.xcodeproj");
     if !xcodeproj.is_dir() {
-        return Err("keestart.xcodeproj not found in app bundle".into());
+        return Err("KeeStartSign.xcodeproj not found in app bundle".into());
     }
 
     // ------------------------------------------------------------------
@@ -430,32 +468,58 @@ pub fn sign_or_renew(app_path: &Path) -> Result<bool, String> {
     let team_id = identity.as_ref().and_then(|id| find_team_id(id));
 
     // ------------------------------------------------------------------
-    // 2.  Inject Team ID into Xcode project (or leave placeholder for
-    //     xcodebuild to resolve).
-    // ------------------------------------------------------------------
-    let pbxproj = xcodeproj.join("project.pbxproj");
-    let template = std::fs::read_to_string(&pbxproj)
-        .map_err(|e| format!("Could not read project.pbxproj: {e}"))?;
-    if template.contains("__TEAM_ID_PLACEHOLDER__") {
-        let team_id_str = team_id.as_deref().unwrap_or("__TEAM_ID_PLACEHOLDER__");
-        let patched = template.replace("__TEAM_ID_PLACEHOLDER__", team_id_str);
-        std::fs::write(&pbxproj, patched.as_bytes())
-            .map_err(|e| format!("Could not write project.pbxproj: {e}"))?;
-    }
-
-    // ------------------------------------------------------------------
-    // 3.  Ensure provisioning profile exists. If not, run xcodebuild
+    // 2.  Ensure provisioning profile exists. If not, run xcodebuild
     //     which creates both a new certificate and a provisioning profile.
     //     When called from the manual "Renew" button, always run xcodebuild
     //     to force a fresh certificate and profile.
+    //     The Team ID was already injected into project.pbxproj by
+    //     post_build.rs before copying the project into the .app bundle.
     // ------------------------------------------------------------------
     let is_manual_renew = std::env::var("KEESTART_MANUAL_RENEW").is_ok();
-    if !provisioning_profile_exists() || is_manual_renew {
-        // On manual renew, delete the old provisioning profile first so
-        // xcodebuild is forced to create a fresh one.
-        if is_manual_renew {
-            delete_existing_profiles();
+
+    // Figure out what needs renewal.  The certificate (1 year) and
+    // provisioning profile (7 days) have independent lifetimes.
+    // xcodebuild alone only refreshes the profile — to get a new
+    // certificate we must delete the old one first.
+    let cert_expired = identity
+        .as_ref()
+        .and_then(|id| cert_expiry(id))
+        .map(|expiry| {
+            let now = SystemTime::now();
+            expiry <= now
+                || expiry
+                    .duration_since(now)
+                    .ok()
+                    .is_some_and(|d| d < Duration::from_secs(86400))
+        })
+        .unwrap_or(false);
+
+    let profile_expired = find_profile_path()
+        .and_then(|path| profile_expiry(&path))
+        .map(|expiry| {
+            let now = SystemTime::now();
+            expiry <= now
+                || expiry
+                    .duration_since(now)
+                    .ok()
+                    .is_some_and(|d| d < Duration::from_secs(86400))
+        })
+        .unwrap_or(true); // absent = treat as expired
+
+    let need_xcodebuild = is_manual_renew || cert_expired || profile_expired;
+
+    if need_xcodebuild {
+        // CERTIFICATE renewal: only when the cert itself is expired or
+        // the user asked for a full manual refresh.  Normal profile-only
+        // refreshes must NOT delete the certificate.
+        if is_manual_renew || cert_expired {
+            if let Some(ref id) = identity {
+                delete_certificate(id);
+            }
         }
+        // PROFILE renewal: delete old profiles whenever we run xcodebuild
+        // so a fresh one is always created.
+        delete_existing_profiles();
         let mut child = Command::new("xcodebuild")
             .args([
                 "-project",
@@ -508,7 +572,7 @@ pub fn sign_or_renew(app_path: &Path) -> Result<bool, String> {
     }
 
     // ------------------------------------------------------------------
-    // 4.  After xcodebuild, find identity + Team ID (now should exist).
+    // 3.  After xcodebuild, find identity + Team ID (now should exist).
     //     If we already had them from step 1, reuse them.
     // ------------------------------------------------------------------
     let (identity, team_id) = match (identity, team_id) {
@@ -518,15 +582,6 @@ pub fn sign_or_renew(app_path: &Path) -> Result<bool, String> {
                 .ok_or_else(|| "No Apple Development signing identity found".to_string())?;
             let tid = find_team_id(&id)
                 .ok_or_else(|| "Could not extract Team ID from certificate".to_string())?;
-
-            // Inject the real Team ID if we used placeholder before.
-            let template2 = std::fs::read_to_string(&pbxproj)
-                .map_err(|e| format!("Could not read project.pbxproj: {e}"))?;
-            if template2.contains("__TEAM_ID_PLACEHOLDER__") {
-                let patched = template2.replace("__TEAM_ID_PLACEHOLDER__", &tid);
-                std::fs::write(&pbxproj, patched.as_bytes())
-                    .map_err(|e| format!("Could not write project.pbxproj: {e}"))?;
-            }
             (id, tid)
         }
     };
@@ -594,10 +649,50 @@ pub fn sign_or_renew(app_path: &Path) -> Result<bool, String> {
 // Provisioning profile helpers
 // ---------------------------------------------------------------------------
 
-/// Check whether a provisioning profile for our bundle ID exists in any
-/// of the standard macOS provisioning profile directories.
-fn provisioning_profile_exists() -> bool {
-    find_profile_path().is_some()
+/// Delete the Apple Development certificate identified by `identity`.
+///
+/// Uses `security find-certificate -c <name> -Z` to get the SHA-1 hash,
+/// then `security delete-certificate -Z <hash>` to remove it from the
+/// keychain. This forces `xcodebuild` to create a fresh certificate.
+fn delete_certificate(identity: &str) {
+    // Get the SHA-1 hash of the certificate.
+    let output = Command::new("security")
+        .args(["find-certificate", "-c", identity, "-Z"])
+        .output();
+    let hash = match output {
+        Ok(o) if o.status.success() => {
+            let stdout = String::from_utf8_lossy(&o.stdout);
+            // The SHA-1 hash is on a line containing "SHA-1 hash:".
+            stdout
+                .lines()
+                .find(|l| l.contains("SHA-1 hash:"))
+                .and_then(|l| l.trim().strip_prefix("SHA-1 hash:"))
+                .map(|s| s.trim().to_string())
+        }
+        _ => None,
+    };
+
+    if let Some(h) = hash {
+        eprintln!("keestart: deleting old certificate (SHA-1: {h})");
+        let status = Command::new("security")
+            .args(["delete-certificate", "-Z", &h])
+            .status();
+        match status {
+            Ok(s) if s.success() => {
+                eprintln!("keestart: deleted certificate '{identity}'");
+            }
+            Ok(s) => {
+                log_signing_error(&format!("Could not delete old certificate (exit: {})", s));
+            }
+            Err(e) => {
+                log_signing_error(&format!("Could not delete old certificate: {e}"));
+            }
+        }
+    } else {
+        log_signing_error(&format!(
+            "Could not find SHA-1 hash for certificate '{identity}' — certificate was not deleted"
+        ));
+    }
 }
 
 /// Delete all provisioning profiles for our bundle ID.
@@ -699,7 +794,7 @@ fn find_profile_path() -> Option<PathBuf> {
 /// Re-exec into the `.app` bundle's binary so the new process has the
 /// valid code signature and entitlements. Replaces the current process
 /// via `exec()` — only returns on error.
-fn reexec_into_app(app: &Path, args: &[String]) -> ! {
+pub fn reexec_into_app(app: &Path, args: &[String]) -> ! {
     use std::os::unix::process::CommandExt;
 
     let app_binary = app.join("Contents/MacOS/keestart");
@@ -708,6 +803,7 @@ fn reexec_into_app(app: &Path, args: &[String]) -> ! {
         std::process::exit(1);
     }
     let err = std::process::Command::new(&app_binary)
+        .env(SIGNING_PERFORMED_ENV, "1")
         .args(&args[1..]) // skip argv[0]
         .exec();
     eprintln!("keestart: could not re-exec: {err}");

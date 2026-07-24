@@ -16,7 +16,19 @@ use crate::app::unlocked::{MainScreen, UnlockedState};
 
 /// Render the Locked screen content.
 ///
-/// Returns a transition request if the user unlocks the store or resets.
+/// Shows an "Authenticate" button that triggers the OS authentication
+/// prompt (Touch ID / Windows Hello / TPM PIN). On success, the sealed
+/// master secret is unwrapped and the store is decrypted.
+///
+/// Also handles:
+/// - **Signing notes**: one-shot notifications about code signing renewal
+///   (shown once via `signing_note.take()`).
+/// - **Key mismatch errors**: if the hardware-backed key changed (e.g. the
+///   user reinstalled macOS), a "Reset" button appears to start fresh.
+///
+/// Returns a screen transition:
+/// - `Screen::Main` when the store is successfully unlocked
+/// - `Screen::Initialize` when the user resets to start fresh
 pub fn render_locked(
     ui: &mut egui::Ui,
     protector: &dyn Protector,
@@ -25,13 +37,16 @@ pub fn render_locked(
     notifications: &mut Vec<Notification>,
     signing_note: &mut Option<String>,
 ) -> Option<super::Screen> {
-    // If there's a signing note (code signing was just renewed), add it as a notification once.
+    // Show the one-shot signing notification if present (e.g. after auto-renew).
+    // `.take()` clears it so it only appears once.
     if let Some(note) = signing_note.take() {
         notifications.push(notify(NotificationKind::Success(note)));
     }
+
     let mut unlocked_main: Option<Box<MainScreen>> = None;
     let mut reset_to_initialize = false;
 
+    // ── Authenticate button row ──────────────────────────────────────
     ui.horizontal(|ui| {
         ui.label("\u{2022}");
         ui.label("A private store already exists. Authenticate to unlock it.");
@@ -39,6 +54,8 @@ pub fn render_locked(
             "Prompts for Windows Hello / Touch ID / TPM PIN to unlock the private store.",
         );
         if btn.clicked() {
+            // The unlock function reads the sealed blob from disk, asks the
+            // hardware-backed Protector to unwrap it, and opens the store.
             match unlock(protector, workdir) {
                 Ok(main) => {
                     notifications.push(notify(NotificationKind::Success(
@@ -55,8 +72,11 @@ pub fn render_locked(
         }
     });
 
-    // Display inline error for key mismatch (needs special UI with Reset button).
+    // ── Key mismatch: the encrypted store can't be decrypted ─────────
+    // This happens when the hardware-backed key changed (OS reinstall,
+    // hardware change, or key deletion). The old sealed blob is useless.
     if let Some(err) = error {
+        // Heuristic: check for known decryption failure signatures.
         let is_key_mismatch = err.contains("decrypt")
             || err.contains("aes-gcm")
             || err.contains("-69")
@@ -72,6 +92,7 @@ pub fn render_locked(
                     .button("Reset")
                     .on_hover_text("Delete the old store and key, then set up from scratch.");
                 if reset_btn.clicked() {
+                    // perform_reset_all removes the store, sealed blob, and protector key.
                     if let Err(e) = perform_reset_all(protector, workdir) {
                         notifications.push(notify(NotificationKind::Error(e)));
                     } else {
@@ -85,6 +106,7 @@ pub fn render_locked(
         }
     }
 
+    // ── Return the appropriate transition ────────────────────────────
     if reset_to_initialize {
         return Some(super::Screen::Initialize);
     }
@@ -94,16 +116,33 @@ pub fn render_locked(
     None
 }
 
-/// Unlock the store by unwrapping the sealed secret and opening `store.kdbx`.
+/// Unlock the store by reading the sealed blob, asking the protector to
+/// unwrap it, then decrypting and parsing `store.kdbx`.
+///
+/// Steps:
+/// 1. Read the sealed blob from disk (`<workdir>/sealed.dat`).
+/// 2. Parse it into a `SealedBlob` (backend tag + payload).
+/// 3. Ask the hardware-backed protector to unwrap → master secret.
+///    This triggers the OS auth prompt (Touch ID / Windows Hello / PIN).
+/// 4. Derive the store password from the master secret (lowercase hex).
+/// 5. Open and decrypt `store.kdbx` with that password.
+/// 6. Return a fully-initialized `MainScreen` with the decrypted store.
 fn unlock(protector: &dyn Protector, workdir: &Workdir) -> Result<Box<MainScreen>, String> {
+    // ── Read + parse the sealed blob ────────────────────────────────
     let bytes = workdir.read_sealed_blob().map_err(|e| e.to_string())?;
     let sealed = SealedBlob::from_bytes(&bytes).map_err(|e| e.to_string())?;
+
+    // ── Unwrap via hardware-backed auth (Touch ID / Hello / PIN) ────
     let master_secret = protector
         .unwrap(KEY_ID, &sealed)
         .map_err(|e| e.to_string())?;
+
+    // ── Derive password + open store ──────────────────────────────
     let password = master_secret_to_password(&master_secret);
     let mut file = std::fs::File::open(workdir.store_path()).map_err(|e| e.to_string())?;
     let store = Store::open(&mut file, &password).map_err(|e| e.to_string())?;
+
+    // ── Build a MainScreen from the unlocked state ────────────────
     Ok(Box::new(MainScreen::unlocked(UnlockedState {
         store,
         master_secret,

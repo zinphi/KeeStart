@@ -39,12 +39,17 @@ pub fn display_path(path: &Path) -> String {
         .unwrap_or(full)
 }
 
-/// Return the path to the `keestart` binary for autostart registration.
+/// Return the path to our own executable for autostart registration.
+///
+/// This is the binary that will be launched by the OS at login (with `--open`).
 pub fn keestart_open_exe_path() -> Option<std::path::PathBuf> {
     std::env::current_exe().ok()
 }
 
 /// Remove a file, treating "not found" as success (idempotent delete).
+///
+/// Used during "Reset all" to clean up store files without erroring if they
+/// don't exist (e.g. the store was already deleted by a previous attempt).
 pub fn remove_file_if_exists(path: &Path) -> Result<(), String> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
@@ -57,8 +62,11 @@ pub fn remove_file_if_exists(path: &Path) -> Result<(), String> {
 // Per-backend display names and labels
 // ---------------------------------------------------------------------------
 
+/// Unicode lock symbol used as the protector icon.
 const PROTECTOR_LABEL: &str = "\u{1F510}";
 
+/// Return the human-readable name of the current platform's protector backend
+/// (e.g. "Windows Hello", "Touch ID / Passcode", "TPM 2.0 + PIN").
 pub fn protector_name() -> &'static str {
     use keestart_core::protector::Backend;
     match Backend::for_current_os() {
@@ -68,10 +76,12 @@ pub fn protector_name() -> &'static str {
     }
 }
 
+/// Full protector label with lock icon, e.g. "🔐 Windows Hello".
 pub fn protector_full_label() -> String {
     format!("{PROTECTOR_LABEL} {}", protector_name())
 }
 
+/// Label for the first setup step: "Create a ... key for this device".
 pub fn protector_step1_label() -> &'static str {
     use keestart_core::protector::Backend;
     match Backend::for_current_os() {
@@ -81,6 +91,7 @@ pub fn protector_step1_label() -> &'static str {
     }
 }
 
+/// Tooltip explaining what the "Create key" button does on this platform.
 pub fn protector_step1_tooltip() -> &'static str {
     use keestart_core::protector::Backend;
     match Backend::for_current_os() {
@@ -97,6 +108,7 @@ pub fn protector_step1_tooltip() -> &'static str {
     }
 }
 
+/// Tooltip explaining what the "Seal" button does on this platform.
 pub fn protector_step2_tooltip() -> &'static str {
     use keestart_core::protector::Backend;
     match Backend::for_current_os() {
@@ -111,6 +123,10 @@ pub fn protector_step2_tooltip() -> &'static str {
     }
 }
 
+/// Detailed security explanation for the current platform's protector.
+///
+/// Describes the hardware binding, brute-force resistance, anti-hammering,
+/// and the limitation (does not protect against same-user processes).
 pub fn protector_threat_tooltip() -> &'static str {
     use keestart_core::protector::Backend;
     match Backend::for_current_os() {
@@ -135,6 +151,7 @@ pub fn protector_threat_tooltip() -> &'static str {
     }
 }
 
+/// Tooltip shown when the store is unlocked: "Unlocked." + threat model.
 pub fn protector_tooltip_unlocked() -> String {
     format!("Unlocked.\n{}", protector_threat_tooltip())
 }
@@ -239,8 +256,11 @@ pub fn render_auth_row(ui: &mut egui::Ui, color: egui::Color32, tooltip: &str) {
     });
 }
 
-/// Render the notification bar (if there are any) below the content.
-/// Call this at the very end of each screen's render function.
+/// Render the notification bar (empty=nothing) below the content area.
+///
+/// Call this at the very end of each screen's render function. Adds a
+/// separator line before the notification bar if there are any active
+/// notifications.
 pub fn render_screen_notifications(ui: &mut egui::Ui, notifications: &mut Vec<Notification>) {
     if !notifications.is_empty() {
         ui.separator();
@@ -248,14 +268,24 @@ pub fn render_screen_notifications(ui: &mut egui::Ui, notifications: &mut Vec<No
     }
 }
 
-/// Reset the working directory: deregister autostart, delete protector key,
-/// remove store.kdbx and sealed blob.
+/// Perform a full reset: deregister autostart, delete protector key, and
+/// remove all persisted files (store.kdbx and sealed blob).
+///
+/// User's KeePassXC `.kdbx` files on disk are NEVER touched — only KeeStart's
+/// own local data is deleted. Autostart deregistration and protector key
+/// deletion are best-effort (errors are silently ignored to maximize cleanup).
 pub fn perform_reset_all(
     protector: &dyn keestart_core::protector::Protector,
     workdir: &Workdir,
 ) -> Result<(), String> {
+    // Best-effort: deregister autostart and delete protector key.
+    // We don't fail the reset if these steps fail — the files are the
+    // critical part and we want to remove them regardless.
     let _ = keestart_core::autostart::deregister();
     let _ = protector.delete(keestart_core::protector::KEY_ID);
+
+    // These MUST succeed for a clean reset. If either file can't be removed,
+    // the old state would persist and potentially corrupt a new setup.
     remove_file_if_exists(&workdir.store_path())?;
     remove_file_if_exists(&workdir.sealed_blob_path())?;
     Ok(())

@@ -2,17 +2,18 @@
 //!
 //! Run via `cargo post build` (requires `cargo-post` and `cargo-bundle`).
 //! 1. Finds the Team ID (from existing cert or placeholder).
-//! 2. Injects Team ID into `macos-support/keestart/keestart.xcodeproj`.
-//! 3. Calls `cargo bundle` to create the `.app` bundle.
-//! 4. Copies the Xcode project into the `.app` for runtime code signing.
+//! 2. Calls `cargo bundle` to create the `.app` bundle.
+//! 3. Copies the Xcode project into the `.app` for runtime code signing.
+//! 4. Injects Team ID into the project.pbxproj INSIDE the .app bundle.
 //!
 //! Actual code signing happens at runtime in `macos_cert.rs`.
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("post_build: {e}");
+        eprintln!("[ERROR] Failed: {e}");
         std::process::exit(1);
     }
+    eprintln!("[OK] Done");
 }
 
 fn run() -> Result<(), String> {
@@ -20,42 +21,41 @@ fn run() -> Result<(), String> {
     use std::path::PathBuf;
     use std::process::Command;
 
-    // ------------------------------------------------------------------
-    // 1.  Find Team ID
-    // ------------------------------------------------------------------
-    let team_id = find_team_id().unwrap_or_else(|_| "__TEAM_ID_PLACEHOLDER__".to_string());
+    let total_steps = 4u32;
+    let mut step = 0u32;
 
     // ------------------------------------------------------------------
-    // 2.  Inject Team ID into Xcode project template
+    // 1/4  Find Team ID
     // ------------------------------------------------------------------
+    step += 1;
+    eprintln!("[{step}/{total_steps}] Finding Team ID...");
+    let team_id = find_team_id().unwrap_or_else(|_| "__TEAM_ID_PLACEHOLDER__".to_string());
+    eprintln!("  -> Team ID: {team_id}");
+
     let manifest_dir = PathBuf::from(
         env::var("CRATE_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string()),
     );
-    let macos_support_dir = manifest_dir.join("../macos-support/keestart");
-    let xcode_project = macos_support_dir.join("keestart.xcodeproj");
-    let pbxproj = xcode_project.join("project.pbxproj");
-    let template = std::fs::read_to_string(&pbxproj).map_err(|e| e.to_string())?;
-    if template.contains("__TEAM_ID_PLACEHOLDER__") {
-        let patched = template.replace("__TEAM_ID_PLACEHOLDER__", &team_id);
-        std::fs::write(&pbxproj, patched.as_bytes()).map_err(|e| e.to_string())?;
-    }
 
     // ------------------------------------------------------------------
-    // 3.  cargo bundle
+    // 2/4  cargo bundle
     // ------------------------------------------------------------------
-    println!("post_build: running cargo bundle...");
+    step += 1;
+    eprintln!("[{step}/{total_steps}] Running cargo bundle...");
     let status = Command::new("cargo")
         .args(["bundle", "--format", "osx"])
         .current_dir(&manifest_dir)
         .status()
         .map_err(|e| format!("cargo bundle failed: {e}"))?;
     if !status.success() {
-        return Err("cargo bundle failed".into());
+        return Err("cargo bundle failed".to_string());
     }
+    eprintln!("  -> Bundle created");
 
     // ------------------------------------------------------------------
-    // 4.  Copy Xcode project into .app for runtime signing
+    // 3/4  Copy Xcode project into .app for runtime signing
     // ------------------------------------------------------------------
+    step += 1;
+    eprintln!("[{step}/{total_steps}] Copying Xcode project into .app bundle...");
     let target_dir = manifest_dir.join("../target");
     let profile = env::var("PROFILE").unwrap_or_else(|_| "debug".into());
     let app_dir = target_dir.join(&profile).join("bundle/osx/keestart.app");
@@ -63,31 +63,44 @@ fn run() -> Result<(), String> {
         return Err(format!("bundle not found at {}", app_dir.display()));
     }
 
+    let macos_support_dir = manifest_dir.join("../macos-support/KeeStartSign");
     let resources_dir = app_dir.join("Contents/Resources");
-    let resources_keestart_dir = resources_dir.join("keestart");
-    // Remove old copy if present.
+    let resources_keestart_dir = resources_dir.join("KeeStartSign");
     let _ = std::fs::remove_dir_all(&resources_keestart_dir);
 
-    println!("post_build: copying Xcode project directory...");
-    println!("  from: {}", macos_support_dir.display());
-    println!("  to:   {}", resources_keestart_dir.display());
-
-    // Copy the entire macos-support/keestart directory (contains .xcodeproj + Swift sources).
     copy_dir_recursively(&macos_support_dir, &resources_keestart_dir)?;
 
-    // Verify the copy worked.
-    let pbxproj_check = resources_keestart_dir.join("keestart.xcodeproj/project.pbxproj");
+    let pbxproj_check = resources_keestart_dir.join("KeeStartSign.xcodeproj/project.pbxproj");
     if !pbxproj_check.is_file() {
         return Err(format!(
-            "Xcode project copy verification failed: {} not found",
+            "project.pbxproj not found at {}",
             pbxproj_check.display()
         ));
     }
 
     // Remove any build artifacts from the copied project.
-    let _ = std::fs::remove_dir_all(resources_keestart_dir.join("keestart.xcodeproj/build"));
+    let _ = std::fs::remove_dir_all(resources_keestart_dir.join("KeeStartSign.xcodeproj/build"));
 
-    println!("post_build: bundled at {}", app_dir.display());
+    eprintln!("  -> Project copied");
+
+    // ------------------------------------------------------------------
+    // 4/4  Inject Team ID into project.pbxproj INSIDE the .app bundle.
+    //      This keeps the source project clean (no personal Team ID).
+    // ------------------------------------------------------------------
+    step += 1;
+    eprintln!("[{step}/{total_steps}] Injecting Team ID into bundled project...");
+    let bundle_pbxproj =
+        app_dir.join("Contents/Resources/KeeStartSign/KeeStartSign.xcodeproj/project.pbxproj");
+    let template = std::fs::read_to_string(&bundle_pbxproj).map_err(|e| e.to_string())?;
+    if template.contains("__TEAM_ID_PLACEHOLDER__") {
+        let patched = template.replace("__TEAM_ID_PLACEHOLDER__", &team_id);
+        std::fs::write(&bundle_pbxproj, patched.as_bytes()).map_err(|e| e.to_string())?;
+        eprintln!("  -> Placeholder replaced in bundled project");
+    } else {
+        eprintln!("  -> Team ID already set, skipping");
+    }
+
+    eprintln!("  -> Bundled at {}", app_dir.display());
     Ok(())
 }
 
@@ -95,34 +108,58 @@ fn run() -> Result<(), String> {
 // Helpers
 // -----------------------------------------------------------------------
 
-/// Recursively copy a directory using Rust's std::fs.
+/// Recursively copy a directory tree using only Rust's std::fs.
+///
+/// Creates the destination directory if it doesn't exist, then iterates
+/// over all entries in the source. Directories are recursively copied;
+/// regular files are copied directly. No symlink handling — the Xcode
+/// project template doesn't contain symlinks.
 fn copy_dir_recursively(src: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
     if !src.is_dir() {
         return Err(format!("source not a directory: {}", src.display()));
     }
+    // Ensure the destination directory exists before copying contents.
     std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+
+    // Iterate over all entries in the source directory.
     for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let file_type = entry.file_type().map_err(|e| e.to_string())?;
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
+
         if file_type.is_dir() {
+            // Recurse into subdirectories (handles xcodeproj/xcworkspace nesting).
             copy_dir_recursively(&src_path, &dst_path)?;
         } else {
+            // Copy regular files.
             std::fs::copy(&src_path, &dst_path).map_err(|e| e.to_string())?;
         }
     }
     Ok(())
 }
 
+/// Extract the Apple Development Team ID from the code signing certificate.
+///
+/// Uses `security find-identity` to list signing identities, locates the
+/// first "Apple Development:" entry, then pipes the certificate through
+/// `openssl x509 -subject` to extract the `OU=` field (the Team ID).
+///
+/// If no Apple Development identity is found, returns a descriptive error
+/// asking the user to add their Apple ID in Xcode Preferences.
 fn find_team_id() -> Result<String, String> {
     use std::process::Command;
 
+    // ── List code signing identities ──────────────────────────────────
     let output = Command::new("security")
         .args(["find-identity", "-v", "-p", "codesigning"])
         .output()
         .map_err(|e| e.to_string())?;
     let stdout = String::from_utf8_lossy(&output.stdout);
+
+    // ── Find the first Apple Development identity ────────────────────
+    // The output format is: 1) HASH "Apple Development: email@example.com (TEAMID)"
+    // We extract the name between the quotes.
     let identity = stdout
         .lines()
         .find(|l| l.contains("Apple Development:"))
@@ -138,12 +175,14 @@ fn find_team_id() -> Result<String, String> {
                 .to_string()
         })?;
 
+    // ── Export the certificate in PEM format ─────────────────────────
     let cert_output = Command::new("security")
         .args(["find-certificate", "-c", &identity, "-p"])
         .output()
         .map_err(|e| e.to_string())?;
     let pem = String::from_utf8_lossy(&cert_output.stdout);
 
+    // ── Pipe PEM to openssl to read the subject ──────────────────────
     let subject = Command::new("openssl")
         .args(["x509", "-subject", "-noout"])
         .stdin(std::process::Stdio::piped())
@@ -161,6 +200,7 @@ fn find_team_id() -> Result<String, String> {
             child.wait_with_output().map_err(|e| e.to_string())
         })?;
 
+    // ── Extract OU= field from subject (e.g. "OU=PBGCKVANB7") ───────
     let subject_str = String::from_utf8_lossy(&subject.stdout);
     subject_str
         .split(',')

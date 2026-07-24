@@ -143,23 +143,35 @@ impl Workdir {
     }
 }
 
+/// Tighten directory permissions to owner-only (0700) on Unix.
+///
+/// On non-Unix targets this is a no-op — Windows relies on the default
+/// owner-only NTFS ACL of `%LOCALAPPDATA%` instead.
 #[cfg(unix)]
 fn tighten_dir_permissions(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
+    // Set directory mode to 0700: owner r/w/x only.
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
 }
 
+/// No-op on non-Unix: Windows ACLs are handled by the OS default.
 #[cfg(not(unix))]
 fn tighten_dir_permissions(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Tighten file permissions to owner-only (0600) on Unix.
+///
+/// On non-Unix targets this is a no-op — Windows relies on the default
+/// owner-only NTFS ACL of `%LOCALAPPDATA%` instead.
 #[cfg(unix)]
 fn tighten_file_permissions(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
+    // Set file mode to 0600: owner read/write only.
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
 }
 
+/// No-op on non-Unix: Windows ACLs are handled by the OS default.
 #[cfg(not(unix))]
 fn tighten_file_permissions(_path: &Path) -> io::Result<()> {
     Ok(())

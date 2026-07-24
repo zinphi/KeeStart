@@ -67,7 +67,7 @@ if $PROFILE_FOUND; then
 else
     echo "→ Creating provisioning profile via xcodebuild …"
     SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-    PROJECT_DIR="$SCRIPT_DIR/keestart/keestart.xcodeproj"
+    PROJECT_DIR="$SCRIPT_DIR/KeeStartSign/KeeStartSign.xcodeproj"
     TEAM_ID=$(security find-identity -v -p codesigning 2>/dev/null \
         | grep "Apple Development:" | head -1 | sed 's/.*"\(.*\)".*/\1/' \
         | xargs -I{} security find-certificate -c "{}" -p 2>/dev/null \

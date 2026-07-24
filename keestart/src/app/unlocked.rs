@@ -1,8 +1,9 @@
 //! MainScreen state and the main management screen orchestrator.
 //!
-//! The `MainScreen` struct holds all unlocked-mode state. `render_main`
-//! orchestrates the sections: auth, KeePassXC path, autostart, entries,
-//! forms, confirmations, and the switch/close flow.
+//! The `MainScreen` struct holds all unlocked-mode state: the decrypted store,
+//! the KeePassXC path, add/modify forms, notifications, and the switch/close
+//! flow state machine. `render_main` orchestrates all the sub-sections in the
+//! correct vertical layout.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -20,34 +21,70 @@ use keestart_core::workdir::Workdir;
 use crate::app::common::*;
 use crate::app::switch::{tick_switch, SwitchPhase, SwitchTarget};
 
+/// The decrypted, in-memory state of an unlocked store.
+///
+/// Contains the parsed `Store` (all entries, settings) and the raw 256-bit
+/// `MasterSecret` needed to re-encrypt and persist changes back to disk.
 pub struct UnlockedState {
+    /// The parsed KDBX store with all entries, settings, and encrypted passwords.
     pub store: Store,
+    /// The raw 256-bit CSPRNG master secret. Used to re-derive the store
+    /// password when writing changes back to disk. Zeroized on lock.
     pub master_secret: MasterSecret,
 }
 
+/// The complete state of the main (unlocked) management screen.
+///
+/// This struct holds everything that's only relevant when the store is
+/// unlocked — forms, confirmations, the switch/close state machine, idle
+/// tracking, and per-screen notifications.
 pub struct MainScreen {
+    /// The unlocked store state (`None` while locked or during first-run).
     pub unlocked: Option<UnlockedState>,
+    /// Resolved path to the KeePassXC executable (`None` if not yet found).
     pub keepassxc_path: Option<PathBuf>,
+    /// The inline "Add a main database" form (open when `Some`).
     pub add_form: Option<super::forms::AddForm>,
+    /// The inline "Modify entry" form (open when `Some`).
     pub modify_form: Option<super::forms::ModifyForm>,
+    /// Per-frame notifications for this screen (success/error messages).
     pub notifications: Vec<Notification>,
+    /// The currently-selected entry ID in the entry list.
     pub selected: Option<Uuid>,
+    /// When `Some`, the "Confirm remove" dialog is shown for this entry.
     pub confirm_remove_target: Option<Uuid>,
+    /// When `true`, the "Reset all" confirmation dialog is shown.
     pub confirm_reset: bool,
+    /// Set to `true` by the manual Lock button or auto-lock timeout.
+    /// Handled at the end of `render_main`.
     pub lock_requested: bool,
+    /// When `Some`, the user clicked "Open"/"Set active" while KeePassXC
+    /// is running — the switch confirmation dialog is shown.
     pub pending_switch: Option<Uuid>,
+    /// The switch/close state machine (polled every frame by `tick_switch`).
     pub switch_phase: SwitchPhase,
+    /// The target entry to spawn after KeePassXC is closed.
     pub switch_target: Option<SwitchTarget>,
+    /// Timestamp of the last user interaction (pointer or keyboard event).
+    /// Used to implement auto-lock after inactivity.
     pub last_activity: std::time::Instant,
+    /// Auto-lock timeout in seconds (0 = disabled, persisted in the store).
     pub timeout_secs: u64,
 }
 
 impl MainScreen {
+    /// Create a MainScreen for a first-run situation (no store yet).
+    ///
+    /// The AddForm is pre-opened so the user can immediately register their
+    /// first database entry. KeePassXC is auto-detected if possible.
+    #[must_use]
     pub fn first_run() -> Self {
         Self {
             unlocked: None,
+            // Try to auto-detect KeePassXC on startup (searches PATH + known locations).
             keepassxc_path: keepassxc::resolve_path(None).ok(),
-            add_form: Some(super::forms::AddForm::new()),
+            // Pre-open the Add form for immediate onboarding.
+            add_form: Some(super::forms::AddForm::default()),
             modify_form: None,
             notifications: Vec::new(),
             selected: None,
@@ -58,18 +95,29 @@ impl MainScreen {
             switch_phase: SwitchPhase::Idle,
             switch_target: None,
             last_activity: std::time::Instant::now(),
-            timeout_secs: 60,
+            timeout_secs: 60, // Default: 60-second auto-lock.
         }
     }
 
+    /// Create a MainScreen from an already-unlocked store.
+    ///
+    /// Restores the KeePassXC path from the store's settings (falling back
+    /// to auto-detection), selects the active entry, and loads the persisted
+    /// timeout value.
+    #[must_use]
     pub fn unlocked(unlocked: UnlockedState) -> Self {
+        // Restore KeePassXC path from store, or auto-detect.
         let keepassxc_path = unlocked
             .store
             .keepassxc_path()
             .or_else(|| keepassxc::resolve_path(None).ok());
+
+        // Pre-select the active entry in the list.
         let selected = unlocked.store.active_entry();
+
         // Load persisted timeout from store (defaults to 60 if not set).
         let timeout_secs = unlocked.store.timeout_secs();
+
         Self {
             unlocked: Some(unlocked),
             keepassxc_path,
@@ -88,12 +136,28 @@ impl MainScreen {
         }
     }
 
+    /// Reset the idle timer to the current time.
+    ///
+    /// Called whenever the user interacts with the UI (pointer press or key
+    /// event). Prevents the auto-lock from triggering.
     pub fn reset_idle(&mut self) {
         self.last_activity = std::time::Instant::now();
     }
 }
 
 /// Render the main management screen.
+///
+/// This is the orchestrator for all unlocked-mode UI. Layout (top to bottom):
+/// 1. Title bar ("KeeStart — Platform-secured...")
+/// 2. Auth row (protector backend + Lock button + auto-lock timeout)
+/// 3. KeePassXC path row (Found/Missing, Re-detect, Browse, Autostart)
+/// 4. Entry list + action buttons
+/// 5. Add/Modify forms (if open)
+/// 6. Confirmation dialogs (remove, switch, reset)
+/// 7. Notification bar
+///
+/// Also handles auto-lock: if `timeout_secs` is non-zero and no user
+/// interaction has occurred within that time window, the store is locked.
 ///
 /// Returns `true` if the store was locked (transition to `Screen::Locked`).
 pub fn render_main(
@@ -102,7 +166,10 @@ pub fn render_main(
     workdir: &Workdir,
     main: &mut MainScreen,
 ) -> bool {
+    // ── Auto-lock idle tracking ─────────────────────────────────────
+    // Only track activity when the store is actually unlocked.
     if main.unlocked.is_some() {
+        // Detect any user interaction (pointer press or keyboard event).
         if ui.input(|i| {
             i.pointer.any_pressed()
                 || i.events
@@ -111,7 +178,8 @@ pub fn render_main(
         }) {
             main.reset_idle();
         }
-        // Only check timeout if auto-lock is enabled (timeout_secs > 0).
+
+        // Check if auto-lock timeout has elapsed (0 = disabled).
         if main.timeout_secs > 0
             && main.last_activity.elapsed() >= Duration::from_secs(main.timeout_secs)
         {
@@ -119,23 +187,28 @@ pub fn render_main(
         }
     }
 
+    // ── Request 1-second repaints for auto-lock countdown ───────────
+    // This keeps the "Auto-lock: 42s" display updating in real-time.
     if main.unlocked.is_some() {
         ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
 
+    // ── Poll the KeePassXC close state machine ───────────────────────
+    // Non-blocking: checks if KeePassXC has exited and spawns the target.
     tick_switch(workdir, main);
 
+    // ── Render all sections in order ─────────────────────────────────
     render_title_bar(ui);
     ui.separator();
     crate::app::auth_section::render_protector_row(ui, workdir, main);
     ui.separator();
     crate::app::keepassxc_section::render_keepassxc_row(ui, workdir, main);
     ui.separator();
-    crate::app::autostart_section::render_autostart_row(ui, main);
-    ui.separator();
     crate::app::entries_section::render_entries(ui, workdir, main);
 
+    // ── Add form (only rendered when open) ──────────────────────────
     if main.add_form.is_some() {
+        // Destructure to borrow only the fields the form needs.
         let MainScreen {
             add_form,
             unlocked,
@@ -155,6 +228,8 @@ pub fn render_main(
             selected,
         );
     }
+
+    // ── Modify form (only rendered when open) ───────────────────────
     if main.modify_form.is_some() {
         let MainScreen {
             modify_form,
@@ -173,23 +248,30 @@ pub fn render_main(
         );
     }
 
+    // ── Confirmation dialogs (conditional) ──────────────────────────
     crate::app::confirm::render_confirm_remove(ui, workdir, main);
     crate::app::confirm::render_confirm_switch(ui, workdir, main);
     crate::app::confirm::render_confirm_reset(ui, protector, workdir, main);
 
-    // --- Notification bar at the very bottom ---
+    // ── Notification bar at the very bottom ─────────────────────────
     render_screen_notifications(ui, &mut main.notifications);
 
-    // Handle manual lock or inactivity timeout.
+    // ── Handle lock (manual button or auto-lock timeout) ────────────
     if main.lock_requested {
         main.lock_requested = false;
+
+        // Zeroize the master secret to prevent memory leaks.
         if let Some(state) = &mut main.unlocked {
             state.master_secret.zeroize();
         }
+
+        // Clear all volatile state — a fresh `MainScreen` will be created
+        // when the user unlocks again.
         main.unlocked = None;
         main.switch_phase = SwitchPhase::Idle;
         main.notifications.clear();
-        return true;
+
+        return true; // Signal: transition to Locked screen.
     }
 
     false

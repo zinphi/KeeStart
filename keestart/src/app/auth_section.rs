@@ -32,11 +32,14 @@ pub fn render_protector_row(ui: &mut egui::Ui, workdir: &Workdir, main: &mut Mai
     let mut lock_clicked = false;
 
     ui.horizontal(|ui| {
+        // ── Protector backend name (colored) ─────────────────────
         ui.label("Auth:");
         let resp = ui.colored_label(auth_color, protector_full_label());
         resp.on_hover_text(tooltip);
 
+        // ── Lock button + auto-lock timeout (only when unlocked) ──
         if main.unlocked.is_some() {
+            // Lock button: immediately requests a lock at end of frame.
             let lock_btn = ui
                 .button("Lock")
                 .on_hover_text("Lock the store immediately, requiring authentication to unlock.");
@@ -44,8 +47,9 @@ pub fn render_protector_row(ui: &mut egui::Ui, workdir: &Workdir, main: &mut Mai
                 lock_clicked = true;
             }
 
+            // Timeout slider + countdown (only show if not locking).
             if !lock_clicked {
-                // Display countdown or "disabled".
+                // Show remaining seconds countdown or "disabled" label.
                 if main.timeout_secs == 0 {
                     ui.colored_label(COLOR_ERROR, "Auto-lock: disabled");
                 } else {
@@ -54,11 +58,12 @@ pub fn render_protector_row(ui: &mut egui::Ui, workdir: &Workdir, main: &mut Mai
                     ui.label(format!("Auto-lock: {remaining}s /"));
                 }
 
-                // Numeric text field for timeout (0 = disabled, 30..=900 otherwise).
+                // Editable timeout text field (0 = disabled, 30..=900).
                 let mut timeout_str = main.timeout_secs.to_string();
                 let resp = ui
                     .add(egui::TextEdit::singleline(&mut timeout_str).desired_width(30.0))
                     .on_hover_text("Auto-lock timeout in seconds (0 = disabled, 30\u{2013}900).");
+                // Persist on change or focus loss (not every keystroke).
                 if resp.changed() || resp.lost_focus() {
                     if let Ok(val) = timeout_str.trim().parse::<u64>() {
                         let clamped = if val == 0 { 0 } else { val.clamp(30, 900) };
@@ -73,21 +78,31 @@ pub fn render_protector_row(ui: &mut egui::Ui, workdir: &Workdir, main: &mut Mai
         }
     });
 
+    // ── Handle lock request ───────────────────────────
     if lock_clicked {
         main.lock_requested = true;
     }
 }
 
 /// Persist the current timeout value to the store's settings record.
+///
+/// Called whenever the user changes the auto-lock timeout. The value is
+/// written to the store's custom data and persisted to disk immediately.
 fn persist_timeout(workdir: &Workdir, main: &mut MainScreen) {
+    // Guard: can't persist if the store isn't unlocked.
     let Some(state) = &mut main.unlocked else {
         return;
     };
+
+    // Update the in-memory timeout setting.
     state.store.set_timeout_secs(main.timeout_secs);
+
+    // Write the updated store to disk (re-encrypting with the master secret).
     if let Err(e) = workdir.write_store(
         &state.store,
         &master_secret_to_password(&state.master_secret),
     ) {
+        // Surface persistence failures as a red notification.
         main.notifications.push(Notification {
             kind: NotificationKind::Error(format!("Could not save timeout: {e}")),
             created_at: std::time::Instant::now(),

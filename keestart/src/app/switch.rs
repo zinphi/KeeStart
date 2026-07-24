@@ -14,21 +14,45 @@ use keestart_core::workdir::Workdir;
 use crate::app::common::*;
 use crate::app::unlocked::MainScreen;
 
-/// The state machine for the Switch/Close flow.
+/// The state machine controlling KeePassXC process lifecycle transitions.
+///
+/// Runs entirely in the egui frameloop — no blocking threads. The GUI calls
+/// `tick_switch()` every frame to advance the state.
+///
+/// State transitions:
+/// - `Idle` → `Closing` when user initiates a switch or close action
+/// - `Closing` → `Idle` when KeePassXC exits (success) or deadline passes (failure)
 pub enum SwitchPhase {
+    /// No switch in progress — KeePassXC is either running or not.
     Idle,
+    /// A graceful close is in progress. The `lock_child` process sends
+    /// `keepassxc-cli lock` to lock the database before closing, and
+    /// `keepassxc --request-close` has been sent to the main window.
     Closing {
+        /// Subprocess that ran `keepassxc-cli lock` (non-blocking).
+        /// Set to `None` when the child exits.
         lock_child: Option<std::process::Child>,
+        /// The PID of the main KeePassXC window we're waiting on.
         pid: keepassxc::Pid,
+        /// After this deadline, give up and show an error (default: 8 seconds).
         deadline: std::time::Instant,
     },
 }
 
 /// The target entry for a pending switch (what to spawn after closing).
+/// The target entry for a pending switch (what to spawn after closing).
+///
+/// Stored when KeePassXC is currently running and the user wants to switch
+/// to a different database. `tick_switch()` consumes this once the old
+/// process has exited.
 pub struct SwitchTarget {
+    /// The human-readable entry title (shown in notifications).
     pub title: String,
+    /// Absolute path to the `.kdbx` file to open.
     pub main_db_path: PathBuf,
+    /// Optional absolute path to a keyfile for the database.
     pub keyfile_path: Option<PathBuf>,
+    /// The database password (piped via stdin — never on argv).
     pub password: SecretString,
 }
 
@@ -41,7 +65,14 @@ fn notify(kind: NotificationKind) -> Notification {
 }
 
 /// Poll the KeePassXC close state machine each frame.
+///
+/// Called from the main render loop. When in `SwitchPhase::Closing`:
+/// 1. Check if the `--lock` child process has exited (non-blocking `try_wait`).
+/// 2. Check if the main KeePassXC process has exited (via `is_running_by_pid`).
+/// 3. If KeePassXC exited → spawn the target entry (if any).
+/// 4. If the deadline passed → give up and show an error.
 pub fn tick_switch(workdir: &Workdir, main: &mut MainScreen) {
+    // Only run if we're actually in the Closing phase.
     let SwitchPhase::Closing {
         lock_child,
         pid,
@@ -51,15 +82,18 @@ pub fn tick_switch(workdir: &Workdir, main: &mut MainScreen) {
         return;
     };
 
+    // ── Step 1: check if the `--lock` child finished ─────────────────
     if let Some(child) = lock_child {
         match child.try_wait() {
-            Ok(Some(_)) => *lock_child = None,
-            Ok(None) => {}
-            Err(_) => *lock_child = None,
+            Ok(Some(_)) => *lock_child = None, // Child exited — done.
+            Ok(None) => {}                     // Still running.
+            Err(_) => *lock_child = None,      // Error — give up on the child.
         }
     }
 
+    // ── Step 2: check if the main KeePassXC process exited ───────────
     if !keepassxc::is_running_by_pid(*pid) {
+        // Process is gone — take the pending target and spawn it.
         let target = main.switch_target.take();
         main.switch_phase = SwitchPhase::Idle;
         if let Some(target) = target {
@@ -68,6 +102,7 @@ pub fn tick_switch(workdir: &Workdir, main: &mut MainScreen) {
         return;
     }
 
+    // ── Step 3: deadline check ───────────────────────────────────────
     if std::time::Instant::now() >= *deadline {
         main.switch_phase = SwitchPhase::Idle;
         main.switch_target = None;
@@ -78,13 +113,19 @@ pub fn tick_switch(workdir: &Workdir, main: &mut MainScreen) {
 }
 
 /// Spawn the target KeePassXC process for a switch/activate action.
+///
+/// Called after KeePassXC has been successfully closed. Uses
+/// `keepassxc::spawn` which pipes the password via stdin (never on argv).
 fn spawn_target(_workdir: &Workdir, main: &mut MainScreen, target: &SwitchTarget) {
+    // Guard: we can't spawn without knowing where KeePassXC is.
     let Some(kx_path) = &main.keepassxc_path else {
         main.notifications.push(notify(NotificationKind::Error(
             "KeePassXC path not detected yet".to_string(),
         )));
         return;
     };
+
+    // Spawn KeePassXC with the target entry's credentials.
     match keepassxc::spawn(
         kx_path,
         &target.main_db_path,
@@ -108,19 +149,36 @@ fn spawn_target(_workdir: &Workdir, main: &mut MainScreen, target: &SwitchTarget
 }
 
 /// Close KeePassXC without reopening anything (used by the Close button).
+///
+/// Graceful close sequence:
+/// 1. Run `keepassxc-cli lock` (non-blocking child process).
+/// 2. Send `request_close` to the main window.
+/// 3. Enter `SwitchPhase::Closing` with an 8-second deadline.
+///
+/// After the deadline passes, an error notification is shown.
 pub fn close_keepassxc(_workdir: &Workdir, main: &mut MainScreen) {
+    // Guard: can't close if we don't know where KeePassXC is.
     let Some(kx_path) = &main.keepassxc_path else {
         return;
     };
+
+    // Only close if KeePassXC is actually running.
     if let Some(pid) = keepassxc::is_running(kx_path) {
         // Push a single "Closing" notification (not per-frame).
         main.notifications.push(notify(NotificationKind::Closing));
+
+        // Fire `keepassxc-cli lock` to lock the database before closing.
+        // This is non-blocking — we don't wait for it.
         let lock_child = std::process::Command::new(kx_path)
             .arg("--lock")
             .stdin(std::process::Stdio::null())
             .spawn()
             .ok();
+
+        // Send the graceful close request to the main window.
         keepassxc::request_close(pid);
+
+        // Enter the Closing phase with an 8-second deadline.
         main.switch_phase = SwitchPhase::Closing {
             lock_child,
             pid,
@@ -131,9 +189,17 @@ pub fn close_keepassxc(_workdir: &Workdir, main: &mut MainScreen) {
 
 /// Execute the switch: update the active entry, close KeePassXC if running,
 /// then spawn the new entry.
+///
+/// Called when the user clicks "Set active", "Open", or "Reload KeePassXC"
+/// on an entry. Triggers one of two paths:
+///
+/// **KeePassXC NOT running** → directly spawns the new entry.
+/// **KeePassXC IS running** → enters `SwitchPhase::Closing` first, then
+///   `tick_switch()` will spawn the target once the old process exits.
 pub fn begin_switch(workdir: &Workdir, main: &mut MainScreen, target: uuid::Uuid) {
     use keestart_core::secret::master_secret_to_password;
 
+    // ── Validate: store must be loaded ───────────────────────────────
     let Some(state) = &mut main.unlocked else {
         main.notifications.push(notify(NotificationKind::Error(
             "No store loaded".to_string(),
@@ -141,6 +207,7 @@ pub fn begin_switch(workdir: &Workdir, main: &mut MainScreen, target: uuid::Uuid
         return;
     };
 
+    // ── Look up the target entry ─────────────────────────────────────
     let entry = state.store.entries().find(|e| e.id == target);
     let Some(entry) = entry else {
         main.notifications.push(notify(NotificationKind::Error(
@@ -148,6 +215,8 @@ pub fn begin_switch(workdir: &Workdir, main: &mut MainScreen, target: uuid::Uuid
         )));
         return;
     };
+
+    // ── Retrieve the entry's password (redacted in logs) ────────────
     let password = match state.store.entry_password(target) {
         Ok(pw) => pw,
         Err(e) => {
@@ -157,6 +226,7 @@ pub fn begin_switch(workdir: &Workdir, main: &mut MainScreen, target: uuid::Uuid
         }
     };
 
+    // ── Persist the active entry change if needed ────────────────────
     let current_active = state.store.active_entry();
     if current_active != Some(target) {
         state.store.set_active_entry(Some(target));
@@ -170,6 +240,7 @@ pub fn begin_switch(workdir: &Workdir, main: &mut MainScreen, target: uuid::Uuid
         }
     }
 
+    // ── Resolve KeePassXC path ───────────────────────────────────────
     let kx_path = match &main.keepassxc_path {
         Some(p) => p.clone(),
         None => {
@@ -180,7 +251,9 @@ pub fn begin_switch(workdir: &Workdir, main: &mut MainScreen, target: uuid::Uuid
         }
     };
 
+    // ── Branch: running → graceful close first; not running → spawn ──
     if let Some(pid) = keepassxc::is_running(&kx_path) {
+        // KeePassXC IS running — close it gracefully, then spawn.
         main.notifications.push(notify(NotificationKind::Closing));
         let lock_child = std::process::Command::new(&kx_path)
             .arg("--lock")
@@ -189,6 +262,7 @@ pub fn begin_switch(workdir: &Workdir, main: &mut MainScreen, target: uuid::Uuid
             .ok();
         keepassxc::request_close(pid);
 
+        // Store the target so `tick_switch()` spawns it after the close.
         main.switch_target = Some(SwitchTarget {
             title: entry.title.clone(),
             main_db_path: entry.main_db_path.clone(),
@@ -201,6 +275,7 @@ pub fn begin_switch(workdir: &Workdir, main: &mut MainScreen, target: uuid::Uuid
             deadline: std::time::Instant::now() + Duration::from_secs(8),
         };
     } else {
+        // KeePassXC is NOT running — spawn immediately.
         match keepassxc::spawn(
             &kx_path,
             &entry.main_db_path,
