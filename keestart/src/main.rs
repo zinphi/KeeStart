@@ -20,6 +20,9 @@ use keestart_core::workdir::Workdir;
 pub mod app;
 mod protector;
 
+#[cfg(target_os = "macos")]
+mod macos_cert;
+
 /// Application entry point.
 ///
 /// Dispatches between two modes based on CLI arguments:
@@ -30,17 +33,38 @@ fn main() -> eframe::Result<()> {
 
     // --open mode: login launcher (replaces former keestart-open binary).
     if args.iter().any(|a| a == "--open") {
+        #[cfg(target_os = "macos")]
+        {
+            // Certificate check + auto-renew + re-exec if needed.
+            // The login path must be signed to access the SEP key.
+            let cert_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                macos_cert::check_and_renew_if_needed(&args);
+            }));
+            if let Err(panic) = cert_result {
+                eprintln!("keestart: certificate check panicked: {panic:?}");
+            }
+        }
         run_login_open();
         // run_login_open always exits (process::exit), but the compiler
         // doesn't know that.
         std::process::exit(0);
     }
 
-    // On macOS, auto-reroute to a signed .app bundle if one exists next to
-    // the bare binary. This ensures the user always gets persistent SEP key
-    // storage (requires codesigning with keychain-access-groups entitlement).
     #[cfg(target_os = "macos")]
-    reroute_to_signed_app_if_available();
+    {
+        // Certificate check + auto-renew + re-exec if needed.
+        // Must run on the main thread because reexec_self() calls exec()
+        // which replaces the entire process.
+        let cert_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            macos_cert::check_and_renew_if_needed(&args);
+        }));
+        if let Err(panic) = cert_result {
+            eprintln!("keestart: certificate check panicked: {panic:?}");
+        }
+        // Auto-reroute to a signed .app bundle if one exists next to
+        // the bare binary.
+        reroute_to_signed_app_if_available();
+    }
 
     // Launch the egui/eframe GUI window.
     let native_options = eframe::NativeOptions {

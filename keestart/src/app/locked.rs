@@ -23,7 +23,12 @@ pub fn render_locked(
     workdir: &Workdir,
     error: &mut Option<String>,
     notifications: &mut Vec<Notification>,
+    signing_note: &mut Option<String>,
 ) -> Option<super::Screen> {
+    // If there's a signing note (code signing was just renewed), add it as a notification once.
+    if let Some(note) = signing_note.take() {
+        notifications.push(notify(NotificationKind::Success(note)));
+    }
     let mut unlocked_main: Option<Box<MainScreen>> = None;
     let mut reset_to_initialize = false;
 

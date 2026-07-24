@@ -35,6 +35,98 @@ use crate::protector::make_protector;
 use common::*;
 use unlocked::MainScreen;
 
+/// Check whether code signing was performed during this launch.
+#[cfg(target_os = "macos")]
+fn signing_performed() -> bool {
+    crate::macos_cert::take_signing_performed()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn signing_performed() -> bool {
+    false
+}
+
+/// Trigger a manual code signing renewal. Returns an error message on failure.
+#[cfg(target_os = "macos")]
+fn renew_certificate() -> Result<(), String> {
+    let app = crate::macos_cert::find_app_bundle()
+        .ok_or_else(|| "Not inside an .app bundle".to_string())?;
+    // Set env var so sign_or_renew() always runs xcodebuild (forces fresh cert + profile).
+    std::env::set_var("KEESTART_MANUAL_RENEW", "1");
+    let result = crate::macos_cert::sign_or_renew(&app).map(|_| ());
+    std::env::remove_var("KEESTART_MANUAL_RENEW");
+    result
+}
+
+#[cfg(not(target_os = "macos"))]
+fn renew_certificate() -> Result<(), String> {
+    Err("Code signing is only available on macOS".to_string())
+}
+
+/// Retrieve any stored code signing error (macOS only).
+#[cfg(target_os = "macos")]
+fn get_signing_error() -> Option<String> {
+    crate::macos_cert::take_signing_error()
+}
+
+/// Stub for non-macOS platforms.
+#[cfg(not(target_os = "macos"))]
+fn get_signing_error() -> Option<String> {
+    None
+}
+
+/// Render the certificate validity display and manual renew button, right-aligned
+/// on the auth row. Only shown on macOS in the Locked screen.
+fn render_cert_validity(ui: &mut egui::Ui, notifications: &mut Vec<Notification>) {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(validity) = crate::macos_cert::cert_remaining_secs() {
+            let time_text = {
+                let days = validity / 86400;
+                let hours = (validity % 86400) / 3600;
+                if days > 0 {
+                    format!("{days}d {hours}h")
+                } else {
+                    format!("{hours}h")
+                }
+            };
+            // Green if > 1d, orange if < 1d, red if expired.
+            let time_color = if validity == 0 {
+                COLOR_ERROR
+            } else if validity > 86400 {
+                COLOR_SUCCESS
+            } else {
+                COLOR_WARNING
+            };
+            ui.label("Signature validity: ");
+            ui.colored_label(time_color, time_text);
+            if ui
+                .button("Renew")
+                .on_hover_text(
+                    "Manually renew the code signing certificate and provisioning profile.",
+                )
+                .clicked()
+            {
+                match renew_certificate() {
+                    Ok(()) => {
+                        notifications.push(notify(NotificationKind::Success(
+                            "Code signing renewed. Restart the app for changes to take effect."
+                                .to_string(),
+                        )));
+                    }
+                    Err(e) => {
+                        notifications.push(notify(NotificationKind::Error(e)));
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (ui, notifications);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Application state machine
 // ---------------------------------------------------------------------------
@@ -58,7 +150,10 @@ pub enum Screen {
     /// No hardware-backed auth available (TPM/SEP absent). Shows instructions.
     Refused(String),
     /// Store exists but is locked — needs Protector.unwrap() to proceed.
-    Locked { error: Option<String> },
+    Locked {
+        error: Option<String>,
+        signing_note: Option<String>,
+    },
     /// Guided first-run setup (two-step init: provision key, seal secret).
     Initialize,
     /// The full management screen (entries, autostart, settings).
@@ -86,16 +181,39 @@ impl App {
             }
         };
 
+        // Check if signing was performed during launch.
+        let signing_just_performed = signing_performed();
+        let signing_note = if signing_just_performed {
+            Some("Code signing was renewed".to_string())
+        } else {
+            None
+        };
+
         let screen = match protector.capability() {
-            Err(_) => Screen::Refused(
-                "KeeStart requires Windows Hello (TPM-backed), macOS Touch ID/Secure \
-                 Enclave, or a Linux TPM2 with a PIN. Please enroll one of these and restart \
-                 KeeStart."
-                    .to_string(),
-            ),
+            Err(_) => {
+                // Check if there's a stored signing error from macos_cert.
+                let signing_msg = get_signing_error();
+                let msg = match signing_msg {
+                    Some(e) => format!(
+                        "Code signing error: {e}\n\n\
+                         KeeStart requires a valid Apple Development certificate for the \
+                         Secure Enclave backend. Please open Xcode → Preferences → Accounts \
+                         and ensure your Apple ID is signed in."
+                    ),
+                    None => format!(
+                        "KeeStart requires Windows Hello (TPM-backed), macOS Touch ID/Secure \
+                         Enclave, or a Linux TPM2 with a PIN. Please enroll one of these and \
+                         restart KeeStart."
+                    ),
+                };
+                Screen::Refused(msg)
+            }
             Ok(()) => {
                 if workdir.store_path().is_file() {
-                    Screen::Locked { error: None }
+                    Screen::Locked {
+                        error: None,
+                        signing_note,
+                    }
                 } else {
                     Screen::Initialize
                 }
@@ -137,15 +255,21 @@ impl eframe::App for App {
                         ui.label(message.as_str());
                         None
                     }
-                    Screen::Locked { error } => {
+                    Screen::Locked {
+                        error,
+                        signing_note,
+                    } => {
                         let workdir = self.workdir.as_ref().expect("workdir resolved when Locked");
                         render_title_bar(ui);
                         ui.separator();
-                        render_auth_row(
-                            ui,
-                            COLOR_AUTH_LOCKED,
-                            "Locked. Authenticate to unlock the private store.",
-                        );
+                        ui.horizontal(|ui| {
+                            render_auth_row(
+                                ui,
+                                COLOR_AUTH_LOCKED,
+                                "Locked. Authenticate to unlock the private store.",
+                            );
+                            render_cert_validity(ui, &mut self.notifications);
+                        });
                         ui.separator();
                         let transition = locked::render_locked(
                             ui,
@@ -153,6 +277,7 @@ impl eframe::App for App {
                             workdir,
                             error,
                             &mut self.notifications,
+                            &mut *signing_note,
                         );
                         render_screen_notifications(ui, &mut self.notifications);
                         transition
@@ -185,7 +310,10 @@ impl eframe::App for App {
                             unlocked::render_main(ui, self.protector.as_ref(), workdir, main);
                         // Main screen manages its own notifications internally.
                         if locked {
-                            Some(Screen::Locked { error: None })
+                            Some(Screen::Locked {
+                                error: None,
+                                signing_note: None,
+                            })
                         } else if !workdir.store_path().is_file() {
                             Some(Screen::Initialize)
                         } else {
