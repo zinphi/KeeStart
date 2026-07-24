@@ -35,44 +35,22 @@ fn main() -> eframe::Result<()> {
     // ── Dispatch: --open mode vs GUI mode ────────────────────────────
     if args.iter().any(|a| a == "--open") {
         // --open mode: one-shot login launcher (non-interactive).
-        // Runs `keestart --open` at login via autostart — unwraps the
-        // sealed secret, opens the private store, spawns KeePassXC, exits.
-        #[cfg(target_os = "macos")]
-        {
-            // On macOS, check certificate + auto-renew BEFORE running the
-            // login flow. The SEP key requires a valid code signature.
-            let cert_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                macos_cert::check_and_renew_if_needed(&args);
-            }));
-            if let Err(panic) = cert_result {
-                eprintln!("keestart: certificate check panicked: {panic:?}");
-            }
-        }
+        // Runs at login via autostart — unwraps sealed secret, opens
+        // private store, spawns KeePassXC, exits.
+        // On macOS, ensure_ready() verifies code signing certs BEFORE
+        // the login flow (SEP key requires valid signature).
+        protector::ensure_ready(&args);
         run_login_open();
-        // run_login_open always exits (process::exit), but the compiler
-        // doesn't know that.
         std::process::exit(0);
     }
 
     // ── GUI mode ─────────────────────────────────────────────────────
-    #[cfg(target_os = "macos")]
-    {
-        // Certificate check runs BEFORE the GUI so we can re-exec into
-        // the signed .app bundle if needed. Must run on the main thread
-        // because exec() replaces the entire process.
-        let cert_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            macos_cert::check_and_renew_if_needed(&args);
-        }));
-        if let Err(panic) = cert_result {
-            eprintln!("keestart: certificate check panicked: {panic:?}");
-        }
-        // If we're running from a bare binary next to a signed .app,
-        // exec the .app's binary instead.
-        reroute_to_signed_app_if_available();
-    }
+    // Platform-specific prerequisite checks run BEFORE the GUI.
+    // On macOS: certificate verification + auto-renew + re-exec into
+    // signed .app bundle if needed. Must run on main thread (exec()).
+    protector::ensure_ready(&args);
 
     // ── Load icon from embedded PNG (all platforms) ──────────────────
-    // `build.rs` copies a 512×512 PNG into keestart/ at compile time.
     let icon = load_app_icon();
 
     // ── Launch the egui/eframe GUI window ────────────────────────────
@@ -109,50 +87,13 @@ fn run_login_open() {
         }
     };
 
-    // Construct the per-OS hardware-backed Protector backend.
-    #[cfg(target_os = "windows")]
-    let protector = keestart_core::windows_hello::WindowsHelloProtector::new();
-    #[cfg(target_os = "macos")]
-    let protector = keestart_core::mac_secure_enclave::MacSecureEnclaveProtector::new();
-    // Linux TPM2+PIN backend is not yet implemented — fail closed.
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "windows")))]
-    let protector = {
-        struct NoProtectorAvailable;
-        impl Protector for NoProtectorAvailable {
-            fn capability(&self) -> Result<(), keestart_core::protector::ProtectorError> {
-                Err(keestart_core::protector::ProtectorError::Unavailable)
-            }
-            fn provision(&self, _: &str) -> Result<(), keestart_core::protector::ProtectorError> {
-                Err(keestart_core::protector::ProtectorError::Unavailable)
-            }
-            fn wrap(
-                &self,
-                _: &str,
-                _: &keestart_core::secret::MasterSecret,
-            ) -> Result<
-                keestart_core::protector::SealedBlob,
-                keestart_core::protector::ProtectorError,
-            > {
-                Err(keestart_core::protector::ProtectorError::Unavailable)
-            }
-            fn unwrap(
-                &self,
-                _: &str,
-                _: &keestart_core::protector::SealedBlob,
-            ) -> Result<keestart_core::secret::MasterSecret, keestart_core::protector::ProtectorError>
-            {
-                Err(keestart_core::protector::ProtectorError::Unavailable)
-            }
-            fn delete(&self, _: &str) -> Result<(), keestart_core::protector::ProtectorError> {
-                Err(keestart_core::protector::ProtectorError::Unavailable)
-            }
-        }
-        NoProtectorAvailable
-    };
+    // Construct the per-OS hardware-backed Protector backend via the
+    // centralized factory (no platform-specific cfg here).
+    let protector = protector::make_protector();
 
     // Run the one-shot handover flow: unwrap → open store → resolve active
     // entry → spawn keepassxc.
-    match handover::open_active_entry(&protector, &workdir) {
+    match handover::open_active_entry(&*protector, &workdir) {
         Ok(()) => {
             log_status(&workdir, "opened active entry");
         }
@@ -183,60 +124,6 @@ fn log_status(workdir: &Workdir, message: &str) {
     {
         let _ = writeln!(file, "{timestamp} {message}");
     }
-}
-
-/// On macOS, if the current process is running from a bare (unsigned or
-/// session-only) binary but a signed `.app` bundle with the required
-/// provisioning profile exists in the same directory, automatically exec
-/// the `.app` bundle's binary instead so the user always gets persistent
-/// SEP key storage without manual .app launching.
-///
-/// The check avoids re-execing if we're already inside `Contents/MacOS`,
-/// which would indicate we're already running from the .app bundle.
-#[cfg(target_os = "macos")]
-fn reroute_to_signed_app_if_available() {
-    use std::os::unix::process::CommandExt;
-    use std::path::Path;
-    use std::process::Command;
-
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-
-    // If we're already inside Contents/MacOS, we're running from the .app
-    // bundle — nothing to do.
-    if exe
-        .ancestors()
-        .any(|a| a.file_name().is_some_and(|n| n == "Contents"))
-    {
-        return;
-    }
-
-    // Look for keestart.app next to the bare binary's directory.
-    let app = exe.parent().unwrap_or(Path::new(".")).join("keestart.app");
-    let app_binary = app.join("Contents/MacOS/keestart");
-    if !app_binary.is_file() {
-        return;
-    }
-
-    // Quick check: does the bundle have the required entitlements?
-    let has_entitlement = Command::new("codesign")
-        .args(["-d", "--entitlements", "-"])
-        .arg(&app)
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("keychain-access-groups"))
-        .unwrap_or(false);
-
-    if has_entitlement {
-        eprintln!("keestart: auto-rerouting to signed keestart.app");
-        // exec() replaces the current process — only returns on error.
-        let err = Command::new(&app_binary)
-            .args(std::env::args().skip(1))
-            .exec();
-        eprintln!("keestart: could not exec keestart.app: {err}");
-        std::process::exit(1);
-    }
-    // No signed app bundle found — proceed with the current binary (session-only).
 }
 
 /// Load the app icon from the embedded KeeStartLogo.png.

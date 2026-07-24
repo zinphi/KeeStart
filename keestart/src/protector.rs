@@ -1,9 +1,17 @@
-//! Constructs the real per-OS `Protector` backend for this GUI binary.
+//! Per-platform protector subsystem: factory, initialization, and integrity.
 //!
-//! Mirrors `keestart --open`'s pattern: on platforms without a real
-//! hardware-gated backend yet (Linux TPM2+PIN is still pending a hardware
-//! spike, see plan.md's Phase 3), this always fails closed rather than
-//! falling back to a software KDF.
+//! This module owns all platform-specific concerns related to the hardware-backed
+//! protector subsystem. It provides:
+//!
+//! - `make_protector()` — factory for the per-OS Protector backend (unchanged)
+//! - `ensure_ready()` — platform-specific prerequisite checks before protector use
+//!   (macOS: code signing cert verification + renewal; other platforms: no-op)
+//! - Integrity status queries (`take_signing_status`, `take_signing_error`,
+//!   `cert_remaining_secs`, `renew_certificate`) — cross-platform APIs that
+//!   delegate to macOS cert logic or return None/Err on other platforms.
+//!
+//! All other modules (main.rs, app/mod.rs) call these functions without any
+//! `#[cfg(target_os)]` awareness.
 
 use keestart_core::protector::Protector;
 
@@ -71,5 +79,145 @@ impl Protector for NoProtectorAvailable {
     /// Always fails — no TPM2 backend compiled in.
     fn delete(&self, _key_id: &str) -> Result<(), keestart_core::protector::ProtectorError> {
         Err(keestart_core::protector::ProtectorError::Unavailable)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Platform initialization — called from main.rs before GUI or --open mode
+// ---------------------------------------------------------------------------
+
+/// Ensure the platform environment is ready for the protector subsystem.
+///
+/// On macOS, this checks code signing certificate validity, renews if needed,
+/// and may re-exec into a signed `.app` bundle. On other platforms this is a
+/// no-op (placeholder for future Hello enrollment / TPM availability checks).
+///
+/// Must run on the main thread before creating the protector, because macOS
+/// `exec()` replaces the entire process.
+pub fn ensure_ready(args: &[String]) {
+    #[cfg(target_os = "macos")]
+    {
+        // Certificate check + auto-renew + re-exec if needed.
+        let cert_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::macos_cert::check_and_renew_if_needed(args);
+        }));
+        if let Err(panic) = cert_result {
+            eprintln!("keestart: certificate check panicked: {panic:?}");
+        }
+        // If we're running from a bare binary next to a signed .app,
+        // exec the .app's binary instead so SEP key persistence works.
+        crate::macos_cert::reroute_to_signed_app_if_available();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = args; // No-op on non-macOS platforms.
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Integrity status queries — cross-platform, called from app/mod.rs
+// ---------------------------------------------------------------------------
+
+/// Check whether code signing was performed during this launch.
+/// Returns a one-shot notification message, or `None`.
+#[must_use]
+pub fn take_signing_status() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        if crate::macos_cert::take_signing_initial() {
+            return Some("Initial code signing performed successfully".to_string());
+        }
+        if crate::macos_cert::take_signing_performed() {
+            return Some("Code signing was renewed".to_string());
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Retrieve any stored code signing error (macOS only; returns `None` on
+/// other platforms).
+#[must_use]
+pub fn take_signing_error() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_cert::take_signing_error()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Get the remaining seconds until the code signing certificate or
+/// provisioning profile expires. Returns `None` on non-macOS platforms.
+#[must_use]
+pub fn cert_remaining_secs() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_cert::cert_remaining_secs()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Get the remaining seconds for the certificate only.
+#[must_use]
+pub fn cert_remaining_secs_only() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_cert::cert_remaining_secs_only()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Get the remaining seconds for the provisioning profile only.
+#[must_use]
+pub fn profile_remaining_secs_only() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_cert::profile_remaining_secs_only()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// Trigger a manual code signing renewal. On macOS success, restarts the
+/// app into the signed bundle (does NOT return). On non-macOS, returns an
+/// error.
+///
+/// # Errors
+/// Returns a descriptive error string if code signing is not supported on
+/// this platform or if the renewal pipeline fails.
+pub fn renew_certificate() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let app = crate::macos_cert::find_app_bundle()
+            .ok_or_else(|| "Not inside an .app bundle".to_string())?;
+        std::env::set_var("KEESTART_MANUAL_RENEW", "1");
+        let result = crate::macos_cert::sign_or_renew(&app).map(|_| ());
+        std::env::remove_var("KEESTART_MANUAL_RENEW");
+        if result.is_ok() {
+            // Set env var so the re-execed process shows the signing notification.
+            std::env::set_var("KEESTART_SIGNING_PERFORMED", "1");
+            // Collect args and restart into the signed bundle.
+            let args: Vec<String> = std::env::args().collect();
+            crate::macos_cert::reexec_into_app(&app, &args);
+        }
+        result
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("Code signing is only available on macOS".to_string())
     }
 }

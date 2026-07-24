@@ -50,7 +50,7 @@ pub enum HandoverError {
 /// # Errors
 /// Returns the first failing step's error; see [`HandoverError`].
 pub fn open_active_entry(
-    protector: &impl Protector,
+    protector: &dyn Protector,
     workdir: &Workdir,
 ) -> Result<(), HandoverError> {
     // Step 1: Read the sealed blob from disk and parse its wire format.
