@@ -33,7 +33,9 @@ fn run() -> Result<(), String> {
     eprintln!("  -> Team ID: {team_id}");
 
     let manifest_dir = PathBuf::from(
-        env::var("CRATE_MANIFEST_DIR").unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string()),
+        env::var("CRATE_MANIFEST_DIR")
+            .or_else(|_| env::var("CARGO_MANIFEST_DIR"))
+            .unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_string()),
     );
 
     // ------------------------------------------------------------------
@@ -41,8 +43,17 @@ fn run() -> Result<(), String> {
     // ------------------------------------------------------------------
     step += 1;
     eprintln!("[{step}/{total_steps}] Running cargo bundle...");
+    // cargo-post sets CRATE_PROFILE to "debug" or "release". Use the
+    // underlying cargo build arguments (CRATE_BUILD_COMMAND) to pass the
+    // correct flags to `cargo bundle`.
+    let build_cmd = env::var("CRATE_BUILD_COMMAND").unwrap_or_else(|_| "cargo build".to_string());
+    let mut bundle_args: Vec<&str> = vec!["bundle", "--format", "osx"];
+    // If the original build command included --release, pass it through.
+    if build_cmd.contains("--release") {
+        bundle_args.push("--release");
+    }
     let status = Command::new("cargo")
-        .args(["bundle", "--format", "osx"])
+        .args(&bundle_args)
         .current_dir(&manifest_dir)
         .status()
         .map_err(|e| format!("cargo bundle failed: {e}"))?;
@@ -56,9 +67,16 @@ fn run() -> Result<(), String> {
     // ------------------------------------------------------------------
     step += 1;
     eprintln!("[{step}/{total_steps}] Copying Xcode project into .app bundle...");
-    let target_dir = manifest_dir.join("../target");
-    let profile = env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-    let app_dir = target_dir.join(&profile).join("bundle/osx/keestart.app");
+    // cargo-post sets CRATE_OUT_DIR to the correct target directory, e.g.
+    //   target/x86_64-apple-darwin/debug  or  target/x86_64-apple-darwin/release
+    let out_dir = env::var("CRATE_OUT_DIR").unwrap_or_else(|_| {
+        // Fallback for running outside cargo-post (e.g. direct `cargo run`).
+        let target_dir = env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| "target".to_string());
+        let profile = env::var("PROFILE").unwrap_or_else(|_| "debug".to_string());
+        format!("{target_dir}/{profile}")
+    });
+    let out_path = PathBuf::from(&out_dir);
+    let app_dir = out_path.join("bundle/osx/keestart.app");
     if !app_dir.is_dir() {
         return Err(format!("bundle not found at {}", app_dir.display()));
     }

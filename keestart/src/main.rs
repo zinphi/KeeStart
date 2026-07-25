@@ -11,11 +11,14 @@
 
 #![forbid(unsafe_code)]
 
+use std::fs::File;
 use std::io::Write as _;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use keestart_core::handover;
+use keestart_core::kdbx::Store;
+use keestart_core::protector::SealedBlob;
+use keestart_core::secret::master_secret_to_password;
 use keestart_core::workdir::Workdir;
 
 pub mod app;
@@ -70,53 +73,220 @@ fn main() -> eframe::Result<()> {
 
 /// One-shot login launcher (see plan.md's `keestart --open` dataflow).
 ///
-/// Replaces the former `keestart-open` binary. The entire flow is:
-/// resolve workdir → construct per-OS Protector →
-/// handover::open_active_entry (unwrap → open store → resolve active entry
-/// → spawn keepassxc → exit).
+/// Steps (each logged individually to `<workdir>/login.log`):
+/// 1. resolve workdir
+/// 2. construct per-OS Protector
+/// 3. read + parse sealed blob
+/// 4. unwrap master secret (Touch ID / Hello / PIN prompt)
+/// 5. derive store password + decrypt `store.kdbx`
+/// 6. resolve active entry from store
+/// 7. resolve KeePassXC binary path
+/// 8. read entry password from store
+/// 9. spawn KeePassXC with `--pw-stdin`
+/// 10. confirm KeePassXC process is actually alive (poll up to 3s)
 ///
 /// Logs to both stderr and `<workdir>/login.log` (redacted).
 /// Exits with code 0 on success, 1 on failure.
 fn run_login_open() {
-    // Resolve the tool-owned working directory (fails if no per-OS data dir).
+    // ── Step 1: Resolve the working directory ────────────────────
     let workdir = match Workdir::resolve() {
-        Ok(workdir) => workdir,
+        Ok(workdir) => {
+            log(&workdir, "keestart --open: workdir resolved");
+            workdir
+        }
         Err(err) => {
             eprintln!("keestart: could not resolve working directory: {err}");
             std::process::exit(1);
         }
     };
 
-    // Construct the per-OS hardware-backed Protector backend via the
-    // centralized factory (no platform-specific cfg here).
+    // ── Step 2: Build the per-OS Protector ───────────────────────
     let protector = protector::make_protector();
+    log(&workdir, "keestart --open: protector created");
 
-    // Run the one-shot handover flow: unwrap → open store → resolve active
-    // entry → spawn keepassxc.
-    match handover::open_active_entry(&*protector, &workdir) {
-        Ok(()) => {
-            log_status(&workdir, "opened active entry");
+    // ── Step 3: Read and parse the sealed blob from disk ─────────
+    let sealed = match (|| -> Result<_, String> {
+        let bytes = workdir
+            .read_sealed_blob()
+            .map_err(|e| format!("read sealed blob: {e}"))?;
+        let sealed =
+            SealedBlob::from_bytes(&bytes).map_err(|e| format!("parse sealed blob: {e}"))?;
+        Ok(sealed)
+    })() {
+        Ok(s) => {
+            log(&workdir, "keestart --open: sealed blob read and parsed");
+            s
         }
         Err(err) => {
-            log_status(&workdir, &format!("failed: {err}"));
+            log(&workdir, &format!("keestart --open: {err}"));
+            std::process::exit(1);
+        }
+    };
+
+    // ── Step 4: Unwrap master secret via hardware auth ───────────
+    let master_secret = match protector.unwrap(keestart_core::protector::KEY_ID, &sealed) {
+        Ok(ms) => {
+            log(
+                &workdir,
+                "keestart --open: master secret unwrapped (Touch ID / Hello)",
+            );
+            ms
+        }
+        Err(err) => {
+            log(&workdir, &format!("keestart --open: unwrap failed: {err}"));
+            std::process::exit(1);
+        }
+    };
+
+    // ── Step 5: Derive store password + open store.kdbx ──────────
+    let store_password = master_secret_to_password(&master_secret);
+    let store = match (|| -> Result<_, String> {
+        let mut file =
+            File::open(workdir.store_path()).map_err(|e| format!("open store.kdbx: {e}"))?;
+        let store = Store::open(&mut file, &store_password)
+            .map_err(|e| format!("decrypt store.kdbx: {e}"))?;
+        Ok(store)
+    })() {
+        Ok(s) => {
+            log(
+                &workdir,
+                "keestart --open: store.kdbx decrypted successfully",
+            );
+            s
+        }
+        Err(err) => {
+            log(&workdir, &format!("keestart --open: {err}"));
+            std::process::exit(1);
+        }
+    };
+
+    // ── Step 6: Resolve active entry from store ──────────────────
+    let active_id = match store.active_entry() {
+        Some(id) => {
+            log(&workdir, "keestart --open: active entry resolved");
+            id
+        }
+        None => {
+            log(&workdir, "keestart --open: no active entry configured");
+            std::process::exit(1);
+        }
+    };
+    let entry = match store.entries().find(|e| e.id == active_id) {
+        Some(e) => e,
+        None => {
+            log(
+                &workdir,
+                "keestart --open: active entry ID not found in store",
+            );
+            std::process::exit(1);
+        }
+    };
+
+    // ── Step 7: Resolve KeePassXC path from store settings ───────
+    let keepassxc_path = match store.keepassxc_path() {
+        Some(path) => {
+            log(
+                &workdir,
+                &format!("keestart --open: keepassxc path: {}", path.display()),
+            );
+            path
+        }
+        None => {
+            log(
+                &workdir,
+                "keestart --open: no keepassxc path configured in store",
+            );
+            std::process::exit(1);
+        }
+    };
+
+    // ── Step 8: Read entry password from store ──────────────────
+    let password = match store.entry_password(active_id) {
+        Ok(pw) => {
+            log(&workdir, "keestart --open: entry password read from store");
+            pw
+        }
+        Err(err) => {
+            log(
+                &workdir,
+                &format!("keestart --open: could not read entry password: {err}"),
+            );
+            std::process::exit(1);
+        }
+    };
+
+    // ── Step 9: Spawn KeePassXC with --pw-stdin ─────────────────
+    match keestart_core::keepassxc::spawn(
+        &keepassxc_path,
+        &entry.main_db_path,
+        entry.keyfile_path.as_deref(),
+        &password,
+    ) {
+        Ok(_child) => {
+            log(
+                &workdir,
+                &format!(
+                    "keestart --open: keepassxc spawned (db: {}) — checking process...",
+                    entry.main_db_path.display()
+                ),
+            );
+
+            // ── Step 10: Verify the process is actually running ────
+            // KeePassXC may take a moment to initialize after spawn.
+            // Retry up to 3 seconds (6 attempts × 500ms) to confirm
+            // it's alive before we exit.
+            let mut running = false;
+            for attempt in 1..=6 {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                if let Some(pid) = keestart_core::keepassxc::is_running(&keepassxc_path) {
+                    log(
+                        &workdir,
+                        &format!(
+                            "keestart --open: keepassxc confirmed running (PID: {}, attempt {attempt}) — exiting",
+                            pid
+                        ),
+                    );
+                    running = true;
+                    break;
+                }
+            }
+            if !running {
+                log(
+                    &workdir,
+                    "keestart --open: keepassxc process NOT found after 3s — spawn may have failed silently",
+                );
+                std::process::exit(1);
+            }
+        }
+        Err(err) => {
+            log(
+                &workdir,
+                &format!("keestart --open: keepassxc spawn failed: {err}"),
+            );
             std::process::exit(1);
         }
     }
 }
 
-/// Append a redacted status line to `<workdir>/login.log`, and echo to stderr.
+/// Append a timestamped line to stderr AND `<workdir>/login.log`.
 ///
-/// Never logs secrets (only human-readable status messages). The login.log
-/// file is append-only and lives in the tool-owned working directory.
-fn log_status(workdir: &Workdir, message: &str) {
+/// Never logs secrets — only human-readable status messages and file paths.
+/// The login.log file is append-only and lives in the tool-owned working
+/// directory. On failure to write the file, the message is only echoed to
+/// stderr (no crash — the function is best-effort).
+fn log(workdir: &Workdir, message: &str) {
     eprintln!("keestart: {message}");
-    if !workdir.root().is_dir() {
-        return;
-    }
+
     // Timestamp in Unix epoch seconds for easy sorting and minimal overhead.
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+
+    // Ensure the workdir exists before trying to write to it.
+    if !workdir.root().is_dir() {
+        return;
+    }
+
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

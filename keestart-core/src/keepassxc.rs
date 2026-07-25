@@ -159,6 +159,23 @@ pub fn spawn(
     // Positional: the main database file to open.
     command.arg(main_db_path).stdin(Stdio::piped());
 
+    // Detach KeePassXC from our process group so it survives our exit.
+    // On Unix, process_group(0) creates a new process group — the child
+    // won't receive SIGHUP when the parent exits. On Windows,
+    // CREATE_NEW_PROCESS_GROUP prevents the child from being killed when
+    // the parent terminates.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
+        command.creation_flags(DETACHED_PROCESS.0 | CREATE_NEW_PROCESS_GROUP.0);
+    }
+
     // Spawn the child process with a piped stdin.
     let mut child = command.spawn()?;
     // Guaranteed Some: we set `Stdio::piped()` immediately above.
