@@ -127,6 +127,37 @@ impl Protector for WindowsHelloProtector {
             .join()
             .map_err(to_backend_error)
     }
+
+    fn display_name(&self) -> &'static str {
+        "Windows Hello"
+    }
+    fn auth_prompt_kind(&self) -> crate::protector::AuthPromptKind {
+        crate::protector::AuthPromptKind::OsProvided
+    }
+    fn needs_two_step_init(&self) -> bool {
+        true
+    }
+    fn step1_label(&self) -> &'static str {
+        "Create a Windows Hello key for this device"
+    }
+    fn step1_tooltip(&self) -> &'static str {
+        "Prompts Windows Hello to create a hardware-backed key bound to this device."
+    }
+    fn step2_label(&self) -> &'static str {
+        "Seal the master secret with that key"
+    }
+    fn step2_tooltip(&self) -> &'static str {
+        "Prompts Windows Hello to unlock the key and seal the master secret."
+    }
+    fn threat_description(&self) -> &'static str {
+        "Hardware-backed authentication via Windows Hello (TPM-protected PIN/biometric).\n\
+         The secret is bound to this device — no offline brute force possible.\n\
+         Anti-hammering: after repeated wrong attempts, the TPM locks out temporarily.\n\
+         Does NOT protect against another process running as the same OS user."
+    }
+    fn single_step_description(&self) -> &'static str {
+        "Windows Hello requires separate key creation and sealing steps."
+    }
 }
 
 /// Open the named credential and sign the fixed [`CHALLENGE`], returning the

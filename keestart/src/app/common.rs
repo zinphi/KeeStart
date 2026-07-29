@@ -8,6 +8,7 @@ use std::path::Path;
 
 use eframe::egui;
 
+use keestart_core::protector::Protector;
 use keestart_core::workdir::Workdir;
 
 // ---------------------------------------------------------------------------
@@ -65,95 +66,47 @@ pub fn remove_file_if_exists(path: &Path) -> Result<(), String> {
 /// Unicode lock symbol used as the protector icon.
 const PROTECTOR_LABEL: &str = "\u{1F510}";
 
-/// Return the human-readable name of the current platform's protector backend
-/// (e.g. "Windows Hello", "Touch ID / Passcode", "TPM 2.0 + PIN").
-pub fn protector_name() -> &'static str {
-    use keestart_core::protector::Backend;
-    match Backend::for_current_os() {
-        Backend::WindowsHello => "Windows Hello",
-        Backend::MacSecureEnclave => "Touch ID / Passcode",
-        Backend::TpmPin => "TPM 2.0 + PIN",
-    }
+/// Full protector label with lock icon, e.g. "🔐 TPM 2.0 + PIN".
+pub fn protector_full_label(protector: &dyn Protector) -> String {
+    format!("{PROTECTOR_LABEL} {}", protector.display_name())
 }
 
-/// Full protector label with lock icon, e.g. "🔐 Windows Hello".
-pub fn protector_full_label() -> String {
-    format!("{PROTECTOR_LABEL} {}", protector_name())
-}
+// ---------------------------------------------------------------------------
+// Threat tooltip — takes a protector reference so it can call the trait method
+// ---------------------------------------------------------------------------
 
-/// Label for the first setup step: "Create a ... key for this device".
-pub fn protector_step1_label() -> &'static str {
-    use keestart_core::protector::Backend;
-    match Backend::for_current_os() {
-        Backend::WindowsHello => "Create a Windows Hello key for this device",
-        Backend::MacSecureEnclave => "Create a Secure Enclave key for this device",
-        Backend::TpmPin => "Create a TPM-backed key for this device",
-    }
-}
-
-/// Tooltip explaining what the "Create key" button does on this platform.
-pub fn protector_step1_tooltip() -> &'static str {
-    use keestart_core::protector::Backend;
-    match Backend::for_current_os() {
-        Backend::WindowsHello => {
-            "Prompts Windows Hello to create a hardware-backed key bound to this device."
-        }
-        Backend::MacSecureEnclave => {
-            "Creates a Secure Enclave key on this device. No auth prompt — the key is created \
-             silently and will trigger Touch ID / passcode only when it is used to decrypt."
-        }
-        Backend::TpmPin => {
-            "Prompts for a TPM PIN to create a hardware-backed key bound to this device."
-        }
-    }
-}
-
-/// Tooltip explaining what the "Seal" button does on this platform.
-pub fn protector_step2_tooltip() -> &'static str {
-    use keestart_core::protector::Backend;
-    match Backend::for_current_os() {
-        Backend::WindowsHello => {
-            "Prompts Windows Hello to unlock the key and seal the master secret."
-        }
-        Backend::MacSecureEnclave => {
-            "Encrypts the master secret with the Secure Enclave public key. No auth prompt — \
-             public-key encryption does not require authentication."
-        }
-        Backend::TpmPin => "Prompts for the TPM PIN to unlock the key and seal the master secret.",
-    }
-}
-
-/// Detailed security explanation for the current platform's protector.
-///
-/// Describes the hardware binding, brute-force resistance, anti-hammering,
-/// and the limitation (does not protect against same-user processes).
-pub fn protector_threat_tooltip() -> &'static str {
-    use keestart_core::protector::Backend;
-    match Backend::for_current_os() {
-        keestart_core::protector::Backend::WindowsHello => {
-            "Hardware-backed authentication via Windows Hello (TPM-protected PIN/biometric).\n\
-             The secret is bound to this device \u{2014} no offline brute force possible.\n\
-             Anti-hammering: after repeated wrong attempts, the TPM locks out temporarily.\n\
-             Does NOT protect against another process running as the same OS user."
-        }
-        keestart_core::protector::Backend::MacSecureEnclave => {
-            "Hardware-backed authentication via macOS Touch ID or device passcode.\n\
-             Backed by the Secure Enclave \u{2014} no offline brute force possible.\n\
-             Anti-hammering: the Secure Enclave enforces escalating delays.\n\
-             Does NOT protect against another process running as the same OS user."
-        }
-        keestart_core::protector::Backend::TpmPin => {
-            "Hardware-backed authentication via TPM 2.0 with a user-chosen PIN.\n\
-             The secret is sealed to this device \u{2014} no offline brute force possible.\n\
-             Anti-hammering: after maxTries wrong attempts, the TPM locks out for recoveryTime.\n\
-             Does NOT protect against another process running as the same OS user."
-        }
+/// Detailed security explanation for the protector, optionally extended with
+/// DA lockout status.
+pub fn protector_threat_tooltip(
+    protector: &dyn Protector,
+    lockout: Option<keestart_core::protector::LockoutStatus>,
+) -> String {
+    let base = protector.threat_description();
+    if let Some(ls) = lockout {
+        let attempts = format!(
+            "\nRemaining attempts: {}/{}",
+            ls.remaining_attempts, ls.max_attempts
+        );
+        let recovery = if let Some(secs) = ls.recovery_time_secs {
+            format!("\nLockout recovery time: {}s", secs)
+        } else {
+            String::new()
+        };
+        format!("{}{}{}", base, attempts, recovery)
+    } else {
+        base.to_string()
     }
 }
 
 /// Tooltip shown when the store is unlocked: "Unlocked." + threat model.
-pub fn protector_tooltip_unlocked() -> String {
-    format!("Unlocked.\n{}", protector_threat_tooltip())
+pub fn protector_tooltip_unlocked(
+    protector: &dyn Protector,
+    lockout: Option<keestart_core::protector::LockoutStatus>,
+) -> String {
+    format!(
+        "Unlocked.\n{}",
+        protector_threat_tooltip(protector, lockout)
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -248,10 +201,15 @@ pub fn render_title_bar(ui: &mut egui::Ui) {
 /// - Red: uninitialized (no store yet)
 /// - Orange: locked (store exists, needs unlock)
 /// - Green: unlocked (store is open)
-pub fn render_auth_row(ui: &mut egui::Ui, color: egui::Color32, tooltip: &str) {
+pub fn render_auth_row(
+    ui: &mut egui::Ui,
+    protector: &dyn Protector,
+    color: egui::Color32,
+    tooltip: &str,
+) {
     ui.horizontal(|ui| {
         ui.label("Auth:");
-        let resp = ui.colored_label(color, protector_full_label());
+        let resp = ui.colored_label(color, protector_full_label(protector));
         resp.on_hover_text(tooltip);
     });
 }

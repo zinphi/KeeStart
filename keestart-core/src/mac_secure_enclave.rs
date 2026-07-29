@@ -141,6 +141,41 @@ impl Protector for MacSecureEnclaveProtector {
         self.key.take();
         Ok(())
     }
+
+    fn display_name(&self) -> &'static str {
+        "Touch ID / Passcode"
+    }
+    fn auth_prompt_kind(&self) -> crate::protector::AuthPromptKind {
+        crate::protector::AuthPromptKind::OsProvided
+    }
+    fn needs_two_step_init(&self) -> bool {
+        false
+    }
+    fn step1_label(&self) -> &'static str {
+        "Create a Secure Enclave key for this device"
+    }
+    fn step1_tooltip(&self) -> &'static str {
+        "Creates a Secure Enclave key on this device. No auth prompt — the key is created \
+         silently and will trigger Touch ID / passcode only when it is used to decrypt."
+    }
+    fn step2_label(&self) -> &'static str {
+        "Encrypt the master secret with that key"
+    }
+    fn step2_tooltip(&self) -> &'static str {
+        "Encrypts the master secret with the Secure Enclave public key. No auth prompt — \
+         public-key encryption does not require authentication."
+    }
+    fn threat_description(&self) -> &'static str {
+        "Hardware-backed authentication via macOS Touch ID or device passcode.\n\
+         Backed by the Secure Enclave — no offline brute force possible.\n\
+         Anti-hammering: the Secure Enclave enforces escalating delays.\n\
+         Does NOT protect against another process running as the same OS user."
+    }
+    fn single_step_description(&self) -> &'static str {
+        "This will create a Secure Enclave key and encrypt the master secret in one step.\n\
+         No auth prompt is shown during setup — Touch ID or device passcode will be\n\
+         required when unlocking KeeStart later."
+    }
 }
 
 // ---------------------------------------------------------------------------

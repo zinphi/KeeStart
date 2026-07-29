@@ -5,7 +5,7 @@
 //!
 //! - `make_protector()` — factory for the per-OS Protector backend (unchanged)
 //! - `ensure_ready()` — platform-specific prerequisite checks before protector use
-//!   (macOS: code signing cert verification + renewal; other platforms: no-op)
+//!   (macOS PIDODE: code signing cert verification + renewal; other platforms: no-op)
 //! - Integrity status queries (`take_signing_status`, `take_signing_error`,
 //!   `cert_remaining_secs`, `renew_certificate`) — cross-platform APIs that
 //!   delegate to macOS cert logic or return None/Err on other platforms.
@@ -32,54 +32,50 @@ pub fn make_protector() -> Box<dyn Protector> {
     {
         Box::new(keestart_core::mac_secure_enclave::MacSecureEnclaveProtector::new())
     }
-    // Linux: TPM2+PIN backend not yet implemented — fail closed.
+    // Linux: use the real TPM2+PIN backend.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "windows")))]
     {
-        Box::new(NoProtectorAvailable)
+        Box::new(keestart_core::tpm_pin::TpmPinProtector::new())
     }
 }
 
-/// No real hardware-backed backend is implemented yet for this OS (Linux
-/// TPM2+PIN is still pending a hardware spike, see plan.md's Phase 3).
-/// Never wraps/unwraps anything; always fails closed with `Unavailable`.
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "windows")))]
-struct NoProtectorAvailable;
+// ---------------------------------------------------------------------------
+// PIN prompt for Linux TPM2+PIN — login launcher (--open) path
+// ---------------------------------------------------------------------------
 
-#[cfg(all(unix, not(target_os = "macos"), not(target_os = "windows")))]
-impl Protector for NoProtectorAvailable {
-    /// Always reports unavailable — no TPM2 backend compiled in.
-    fn capability(&self) -> Result<(), keestart_core::protector::ProtectorError> {
-        Err(keestart_core::protector::ProtectorError::Unavailable)
-    }
-
-    /// Always fails — no TPM2 backend compiled in.
-    fn provision(&self, _key_id: &str) -> Result<(), keestart_core::protector::ProtectorError> {
-        Err(keestart_core::protector::ProtectorError::Unavailable)
-    }
-
-    /// Always fails — no TPM2 backend compiled in.
-    fn wrap(
-        &self,
-        _key_id: &str,
-        _secret: &keestart_core::secret::MasterSecret,
-    ) -> Result<keestart_core::protector::SealedBlob, keestart_core::protector::ProtectorError>
+/// Read a PIN from `/dev/tty` with echo disabled, then set it on the
+/// protector via [`Protector::set_pin`].
+///
+/// On non-Linux platforms this is a no-op — Windows Hello and macOS
+/// Secure Enclave backends handle auth prompts internally and the
+/// default `set_pin` no-op implementation is sufficient.
+pub fn prompt_pin_for_login(protector: &dyn Protector) {
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "windows")))]
     {
-        Err(keestart_core::protector::ProtectorError::Unavailable)
+        let pin = read_pin_from_tty("KeeStart PIN: ");
+        protector.set_pin(pin);
     }
+    #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "windows"))))]
+    {
+        let _ = protector;
+    }
+}
 
-    /// Always fails — no TPM2 backend compiled in.
-    fn unwrap(
-        &self,
-        _key_id: &str,
-        _blob: &keestart_core::protector::SealedBlob,
-    ) -> Result<keestart_core::secret::MasterSecret, keestart_core::protector::ProtectorError> {
-        Err(keestart_core::protector::ProtectorError::Unavailable)
-    }
-
-    /// Always fails — no TPM2 backend compiled in.
-    fn delete(&self, _key_id: &str) -> Result<(), keestart_core::protector::ProtectorError> {
-        Err(keestart_core::protector::ProtectorError::Unavailable)
-    }
+/// Read a PIN from the terminal with echo disabled.
+///
+/// Uses `rpassword` which is a cross-platform, pure-Rust alternative to
+/// `libc::tcgetattr`/`tcsetattr` — safe in both senses (memory and Rust's
+/// `#![forbid(unsafe_code)]`). Falls back to plain stdin if `/dev/tty` is
+/// unavailable (e.g. headless or piped).
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "windows")))]
+fn read_pin_from_tty(prompt: &str) -> secrecy::SecretString {
+    let pin = rpassword::prompt_password(prompt).unwrap_or_else(|_| {
+        eprintln!("keestart: /dev/tty not available, reading PIN from stdin (echo visible)");
+        let mut buf = String::new();
+        std::io::stdin().read_line(&mut buf).expect("read PIN");
+        buf.trim_end_matches(['\n', '\r']).to_string()
+    });
+    secrecy::SecretString::from(pin)
 }
 
 // ---------------------------------------------------------------------------

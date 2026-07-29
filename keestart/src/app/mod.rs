@@ -1,17 +1,4 @@
 //! The GUI's state machine and screens.
-//!
-//! Organized into sub-modules by concern:
-//! - `common` — shared constants, UI helpers, color definitions
-//! - `initialize` — first-run setup screen
-//! - `locked` — unlock screen
-//! - `unlocked` — main management screen orchestrator
-//! - `auth_section` — protector row (lock button, timeout slider)
-//! - `keepassxc_section` — KeePassXC path row
-//! - `autostart_section` — autostart checkbox
-//! - `entries_section` — entry list + action buttons
-//! - `forms` — Add/Modify entry forms
-//! - `confirm` — confirmation dialogs (remove, switch, reset)
-//! - `switch` — SwitchPhase state machine, polling, process lifecycle
 
 pub mod auth_section;
 pub mod autostart_section;
@@ -22,6 +9,7 @@ pub mod forms;
 pub mod initialize;
 pub mod keepassxc_section;
 pub mod locked;
+pub mod slot_manager;
 pub mod switch;
 pub mod unlocked;
 
@@ -35,7 +23,6 @@ use crate::protector;
 use common::*;
 use unlocked::MainScreen;
 
-/// Format seconds into a human-readable time duration string.
 fn format_seconds(secs: u64) -> String {
     let days = secs / 86400;
     let hours = (secs % 86400) / 3600;
@@ -46,18 +33,12 @@ fn format_seconds(secs: u64) -> String {
     }
 }
 
-/// Render the platform integrity status and manual renewal button,
-/// right-aligned on the auth row. On macOS this shows code signing
-/// certificate validity plus a "Renew" button. On other platforms
-/// nothing is rendered (placeholder for future Hello/TPM status).
 fn render_integrity_status(
     ui: &mut egui::Ui,
     notifications: &mut Vec<Notification>,
     pending_renew: &mut bool,
 ) {
-    // cert_remaining_secs() returns None on non-macOS → nothing shown.
     if let Some(validity) = crate::protector::cert_remaining_secs() {
-        // Format the remaining time as "Xd Yh".
         let time_text = {
             let days = validity / 86400;
             let hours = (validity % 86400) / 3600;
@@ -67,8 +48,6 @@ fn render_integrity_status(
                 format!("{hours}h")
             }
         };
-
-        // Color-coded: green (>1d), orange (<1d), red (expired).
         let time_color = if validity == 0 {
             COLOR_ERROR
         } else if validity > 86400 {
@@ -76,143 +55,129 @@ fn render_integrity_status(
         } else {
             COLOR_WARNING
         };
-
-        // Build hover tooltip showing individual cert + profile expiry.
         let tooltip = {
             let cert = crate::protector::cert_remaining_secs_only()
                 .map(format_seconds)
-                .unwrap_or_else(|| "N/A".to_string());
+                .unwrap_or("N/A".into());
             let profile = crate::protector::profile_remaining_secs_only()
                 .map(format_seconds)
-                .unwrap_or_else(|| "N/A".to_string());
+                .unwrap_or("N/A".into());
             format!("Certificate: {cert}\nProfile: {profile}")
         };
-
-        // Render the status label and Renew button inline.
         ui.label("Signature validity: ");
         let resp = ui.colored_label(time_color, time_text);
         resp.on_hover_text(tooltip);
-
         if ui
             .button("Renew")
             .on_hover_text("Manually renew the code signing certificate and provisioning profile.")
             .clicked()
         {
             notifications.push(notify(NotificationKind::Success(
-                "Renewing code signing certificate and provisioning profile…".to_string(),
+                "Renewing code signing…".into(),
             )));
-            // Defer the blocking renewal to the start of the *next* frame
-            // so egui has a chance to paint the "Renewing…" notification.
             *pending_renew = true;
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Application state machine
-// ---------------------------------------------------------------------------
-
-/// Top-level application state, holding the workdir, protector, and current screen.
 pub struct App {
-    /// The tool-owned per-OS working directory (`None` on fatal resolution errors).
-    /// Contains `store.kdbx`, `sealed.dat`, and `login.log`.
     workdir: Option<Workdir>,
-    /// The per-OS hardware-backed protector (Windows Hello / Secure Enclave / TPM2).
-    /// Created once at startup via `make_protector()` and reused throughout the
-    /// application lifetime.
     protector: Box<dyn Protector>,
-    /// The currently-visible screen in the GUI state machine.
     screen: Screen,
-    /// Initialization phase: 0 = not started, 1 = key created, 2 = sealed.
-    /// Reset to 0 whenever we transition into the Initialize screen.
     init_phase: u8,
-    /// Notifications shared across all screens (locked, initialize, main).
-    /// Rendered at the bottom of every screen via `render_screen_notifications`.
+    two_step_init: bool,
     pub notifications: Vec<Notification>,
-    /// Set to `true` when the user clicks "Renew" so the next frame
-    /// runs the blocking renewal after painting the notification.
     pending_renew: bool,
+    pin_buf: String,
+    pin_confirm_buf: String,
+    pin_reveal: bool,
+    lockout_warned: bool,
+    init_lockout_shown: bool,
+    selected_slot: Option<u32>,
+    cached_slots: Option<Vec<keestart_core::protector::SlotInfo>>,
+    tpm_work_pending: bool,
+    confirm_reset: bool,
+    pending_delete_slot: Option<u32>,
+    active_slot_base: Option<u32>,
 }
 
-/// The five possible screens in the GUI state machine.
 pub enum Screen {
-    /// Unrecoverable error (workdir resolution failure, etc.). Shows a red error message.
     Fatal(String),
-    /// No hardware-backed auth available (TPM/SEP absent). Shows instructions.
     Refused(String),
-    /// Store exists but is locked — needs Protector.unwrap() to proceed.
     Locked {
         error: Option<String>,
         signing_note: Option<String>,
     },
-    /// Guided first-run setup (two-step init: provision key, seal secret).
     Initialize,
-    /// The full management screen (entries, autostart, settings).
+    Working(String),
+    SlotManager {
+        return_to: ReturnScreen,
+    },
     Main(Box<MainScreen>),
 }
 
+#[derive(Clone)]
+pub enum ReturnScreen {
+    Initialize,
+    Locked,
+    Unlocked,
+}
+
 impl App {
-    /// Create a new application instance.
-    ///
-    /// Resolves the working directory, probes Protector capability, and
-    /// transitions to the appropriate initial screen.
     #[must_use]
     pub fn new() -> Self {
-        // ── 1. Build the per-OS hardware-backed protector ───────────
         let protector = protector::make_protector();
+        let two_step = protector.needs_two_step_init();
 
-        // ── 2. Resolve the working directory ─────────────────────────
-        // This finds (or fails to find) the platform-specific data dir.
         let workdir = match Workdir::resolve() {
-            Ok(workdir) => workdir,
+            Ok(w) => w,
             Err(e) => {
-                // Unrecoverable — can't proceed without a workdir.
                 return Self {
                     workdir: None,
                     protector,
                     screen: Screen::Fatal(format!("could not resolve the working directory: {e}")),
                     init_phase: 0,
+                    two_step_init: two_step,
                     notifications: Vec::new(),
                     pending_renew: false,
-                };
+                    pin_buf: String::new(),
+                    pin_confirm_buf: String::new(),
+                    pin_reveal: false,
+                    lockout_warned: false,
+                    init_lockout_shown: false,
+                    selected_slot: None,
+                    cached_slots: None,
+                    tpm_work_pending: false,
+                    confirm_reset: false,
+                    pending_delete_slot: None,
+                    active_slot_base: None,
+                }
             }
         };
-
-        // ── 3. Check if a signing was performed (macOS auto-renew) ───
-        // This produces a one-shot notification shown on the Locked screen.
-        // Returns None on non-macOS platforms.
         let signing_note = protector::take_signing_status();
-
-        // ── 4. Determine the initial screen based on state ──────────
         let screen = match protector.capability() {
+            Err(keestart_core::protector::ProtectorError::PrivilegeRequired) => {
+                Screen::Refused(String::from(
+                    "TPM device exists but is not accessible.\n\
+                 Grant access by running (once after each update):\n\
+                 sudo setcap cap_dac_override=ep /path/to/keestart\n\n\
+                 After running the command, restart KeeStart.",
+                ))
+            }
             Err(_) => {
-                // No hardware-backed auth available — show Refused screen.
-                // On macOS, also check if a signing error was stored.
-                let signing_msg = protector::take_signing_error();
-                let msg = match signing_msg {
-                    Some(e) => format!(
-                        "Code signing error: {e}\n\n\
-                         KeeStart requires a valid Apple Development certificate for the \
-                         Secure Enclave backend. Please open Xcode → Preferences → Accounts \
-                         and ensure your Apple ID is signed in."
-                    ),
-                    None => "KeeStart requires Windows Hello (TPM-backed), macOS Touch ID/Secure \
-                         Enclave, or a Linux TPM2 with a PIN. Please enroll one of these and \
-                         restart KeeStart."
-                        .to_string(),
-                };
+                let msg = protector::take_signing_error().map_or(
+                    "KeeStart requires Windows Hello (TPM-backed), macOS Touch ID/Secure Enclave, or a Linux TPM2 with a PIN. Please enroll one of these and restart KeeStart.".into(),
+                    |e| format!("Code signing error: {e}\n\nKeeStart requires a valid Apple Development certificate for the Secure Enclave backend. Please open Xcode → Preferences → Accounts and ensure your Apple ID is signed in."),
+                );
                 Screen::Refused(msg)
             }
             Ok(()) => {
-                // Hardware auth is available — check if a store already exists.
                 if workdir.store_path().is_file() {
-                    // Store exists: show Locked screen (needs unwrap).
                     Screen::Locked {
                         error: None,
                         signing_note,
                     }
                 } else {
-                    // No store yet: show Initialize screen (first-run setup).
                     Screen::Initialize
                 }
             }
@@ -222,8 +187,20 @@ impl App {
             protector,
             screen,
             init_phase: 0,
+            two_step_init: two_step,
             notifications: Vec::new(),
             pending_renew: false,
+            pin_buf: String::new(),
+            pin_confirm_buf: String::new(),
+            pin_reveal: false,
+            lockout_warned: false,
+            init_lockout_shown: false,
+            selected_slot: None,
+            cached_slots: None,
+            tpm_work_pending: false,
+            confirm_reset: false,
+            pending_delete_slot: None,
+            active_slot_base: None,
         }
     }
 }
@@ -234,127 +211,235 @@ impl Default for App {
     }
 }
 
-/// eframe trait implementation: renders the GUI each frame.
-///
-/// The UI is a top-level state machine dispatching to one of five screens:
-/// - **Fatal**: unrecoverable error (red message, no interaction)
-/// - **Refused**: no hardware auth available (red message + instructions)
-/// - **Locked**: store exists but needs authentication (orange auth row)
-/// - **Initialize**: first-run two-step setup (provision key + seal secret)
-/// - **Main**: fully unlocked management screen
-///
-/// Screen transitions are driven by the return value of each render function:
-/// `Some(Screen::X)` triggers a transition to screen X on the next frame.
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        // ── Deferred certificate renewal (macOS) ─────────────────────
-        // If the user clicked "Renew" last frame, run the blocking renewal
-        // *now* — after the "Renewing…" notification has been painted.
         if self.pending_renew {
             self.pending_renew = false;
-            match protector::renew_certificate() {
-                Ok(()) => {}
-                Err(e) => {
-                    self.notifications.push(notify(NotificationKind::Error(e)));
-                }
+            if let Err(e) = protector::renew_certificate() {
+                self.notifications.push(notify(NotificationKind::Error(e)));
             }
-            // renew_certificate() calls reexec_into_app on success, which
-            // replaces the process — so we only reach this point on error.
             ui.ctx().request_repaint();
             return;
         }
 
+        if self.tpm_work_pending {
+            self.tpm_work_pending = false;
+            let workdir = self.workdir.as_ref().expect("workdir exists");
+            let pin = self.pin_buf.trim().to_string();
+            let selected_slot = self.selected_slot;
+            let result = initialize::provision_and_seal_thread(
+                self.protector.as_ref(),
+                workdir,
+                &pin,
+                selected_slot,
+            );
+            match result {
+                Ok(main) => {
+                    self.pin_buf.clear();
+                    self.pin_confirm_buf.clear();
+                    self.pin_reveal = false;
+                    self.init_phase = 1;
+                    // Set active slot base so the TPM Manager recognizes it.
+                    if let Some(slot) = selected_slot {
+                        self.active_slot_base = Some(slot);
+                    }
+                    self.screen = Screen::Main(Box::new(main));
+                }
+                Err(e) => {
+                    self.screen = Screen::Fatal(e);
+                }
+            }
+            ui.ctx().request_repaint();
+            return;
+        }
+
+        let protector_ref = self.protector.as_ref();
+        let workdir_ref = self.workdir.as_ref();
+
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                let transition = match &mut self.screen {
-                    Screen::Fatal(message) => {
-                        render_title_bar(ui);
-                        ui.colored_label(COLOR_ERROR, format!("Fatal error: {message}"));
-                        None
+                let mut next_screen: Option<Screen> = None;
+                let mut notify_items: Vec<Notification> = Vec::new();
+
+                match &mut self.screen {
+                    Screen::Fatal(message) => { render_title_bar(ui); ui.colored_label(COLOR_ERROR, format!("Fatal error: {message}")); }
+                    Screen::Refused(message) => { render_title_bar(ui); ui.colored_label(COLOR_ERROR, "No usable hardware-backed authentication was found."); ui.label(message.as_str()); }
+                    Screen::Working(message) => {
+                        render_title_bar(ui); ui.separator(); ui.colored_label(COLOR_INFO, message);
+                        ui.separator(); ui.label("The window may appear frozen — this is expected. Please wait…");
+                        self.tpm_work_pending = true; ui.ctx().request_repaint();
                     }
-                    Screen::Refused(message) => {
-                        render_title_bar(ui);
-                        ui.colored_label(
-                            COLOR_ERROR,
-                            "No usable hardware-backed authentication was found.",
-                        );
-                        ui.label(message.as_str());
-                        None
-                    }
-                    Screen::Locked {
-                        error,
-                        signing_note,
-                    } => {
-                        let workdir = self.workdir.as_ref().expect("workdir resolved when Locked");
+                    Screen::Locked { error, signing_note } => {
+                        let workdir = workdir_ref.expect("workdir resolved when Locked");
+                        // Read active slot base from sealed blob (once).
+                        if self.active_slot_base.is_none() && workdir.sealed_blob_path().is_file() {
+                            if let Ok(bytes) = std::fs::read(workdir.sealed_blob_path()) {
+                                if let Ok(blob) = keestart_core::protector::SealedBlob::from_bytes(&bytes) {
+                                    if blob.payload().len() == 4 {
+                                        self.active_slot_base = Some(u32::from_le_bytes(blob.payload()[0..4].try_into().unwrap()));
+                                    }
+                                }
+                            }
+                        }
                         render_title_bar(ui);
                         ui.separator();
                         ui.horizontal(|ui| {
-                            render_auth_row(
-                                ui,
-                                COLOR_AUTH_LOCKED,
-                                "Locked. Authenticate to unlock the private store.",
-                            );
-                            render_integrity_status(
-                                ui,
-                                &mut self.notifications,
-                                &mut self.pending_renew,
-                            );
+                            ui.label("Auth:");
+                            let locked_tooltip = { let lockout = protector_ref.lockout_status(); protector_threat_tooltip(protector_ref, lockout) };
+                            let resp = ui.colored_label(COLOR_AUTH_LOCKED, protector_full_label(protector_ref));
+                            resp.on_hover_text(format!("Locked. Authenticate to unlock.\n{}", locked_tooltip));
+                            if protector_ref.auth_prompt_kind() == keestart_core::protector::AuthPromptKind::Pin {
+                                let pw_flag = !self.pin_reveal;
+                                ui.add_space(4.0); ui.label("PIN:");
+                                ui.add(egui::TextEdit::singleline(&mut self.pin_buf).password(pw_flag).desired_width(80.0));
+                                if ui.button("\u{1F441}").on_hover_text("Toggle PIN visibility").clicked() { self.pin_reveal = !self.pin_reveal; }
+                            }
+                            ui.add_space(8.0);
+                            if ui.button("Authenticate").on_hover_text("Unlock the private store (Touch ID / Windows Hello / TPM PIN).").clicked() {
+                                protector_ref.set_pin(secrecy::SecretString::from(self.pin_buf.clone()));
+                                match locked::unlock(protector_ref, workdir) {
+                                    Ok(main) => { self.pin_buf.clear(); self.pin_reveal = false; next_screen = Some(Screen::Main(main)); }
+                                    Err(e) => {
+                                        notify_items.push(notify(NotificationKind::Error(format!("Unlock failed:\n{e}"))));
+                                        if let Some(ls) = protector_ref.lockout_status() {
+                                            if ls.remaining_attempts <= 3 {
+                                                let recovery = ls.recovery_time_secs.map_or("a period of time".to_string(), |s| format!("{s}s"));
+                                                notify_items.push(notify(NotificationKind::Error(format!(
+                                                    "Only {} attempt{} remain before DA lockout!\nYou will be locked out for {recovery}.\nDouble-check your PIN.",
+                                                    ls.remaining_attempts, if ls.remaining_attempts == 1 { "" } else { "s" }))));
+                                            }
+                                        }
+                                        *error = Some(e);
+                                    }
+                                }
+                                *signing_note = None;
+                            }
+                            render_integrity_status(ui, &mut self.notifications, &mut self.pending_renew);
                         });
+                        if locked::render_key_mismatch(ui, protector_ref, workdir, error, &mut self.notifications) { next_screen = Some(Screen::Initialize); }
+                        if let Some(note) = signing_note.take() { notify_items.push(notify(NotificationKind::Success(note))); }
+
+                        // Reset + TPM Manager
                         ui.separator();
-                        let transition = locked::render_locked(
-                            ui,
-                            self.protector.as_ref(),
-                            workdir,
-                            error,
-                            &mut self.notifications,
-                            &mut *signing_note,
-                        );
+                        ui.colored_label(COLOR_WARNING, "Forgot your PIN or hardware changed?");
+                        ui.horizontal(|ui| {
+                            if ui.button("Reset all").on_hover_text("WARNING: This deletes KeeStart's private store and hardware key. Your KeePassXC databases are NOT affected.").clicked() {
+                                self.confirm_reset = true;
+                            }
+                            if protector_ref.slot_management_capable() && ui.button("Manage TPM Slots").on_hover_text("View and manage TPM persistent handle slots.").clicked() {
+                                next_screen = Some(Screen::SlotManager { return_to: ReturnScreen::Locked });
+                            }
+                        });
+                        if self.confirm_reset {
+                            ui.colored_label(COLOR_WARNING, "This deletes ALL secrets KeeStart stores locally on this device:");
+                            ui.label("\u{2022} the private store with all registered main-database credentials");
+                            ui.label("\u{2022} the hardware-protected master secret and its Protector key");
+                            ui.label("\u{2022} the autostart registration");
+                            ui.colored_label(COLOR_INFO, "Your KeePassXC database files on disk are NOT touched.");
+                            ui.horizontal(|ui| {
+                                if ui.button("Reset all").clicked() {
+                                    self.confirm_reset = false;
+                                    match perform_reset_all(protector_ref, workdir) {
+                                        Ok(()) => {
+                                            notify_items.push(notify(NotificationKind::Success("Store reset. Set up again.".to_string())));
+                                            next_screen = Some(Screen::Initialize);
+                                        }
+                                        Err(e) => { notify_items.push(notify(NotificationKind::Error(e))); }
+                                    }
+                                }
+                                if ui.button("Cancel").clicked() { self.confirm_reset = false; }
+                            });
+                        }
+
+                        if error.is_none() && !self.lockout_warned {
+                            if let Some(ls) = protector_ref.lockout_status() {
+                                if ls.remaining_attempts <= 3 && ls.remaining_attempts > 0 {
+                                    self.lockout_warned = true;
+                                    let recovery = ls.recovery_time_secs.map_or("a period of time".to_string(), |s| format!("{s}s"));
+                                    self.notifications.push(notify(NotificationKind::Error(format!(
+                                        "Only {} attempt{} remain before DA lockout!\nYou will be locked out for {recovery}.\nDouble-check your PIN.",
+                                        ls.remaining_attempts, if ls.remaining_attempts == 1 { "" } else { "s" }))));
+                                }
+                            }
+                        }
                         render_screen_notifications(ui, &mut self.notifications);
-                        transition
                     }
                     Screen::Initialize => {
-                        let workdir = self
-                            .workdir
-                            .as_ref()
-                            .expect("workdir resolved when Initialize");
-                        render_title_bar(ui);
+                        let workdir = workdir_ref.expect("workdir resolved when Initialize");
+                        render_title_bar(ui); ui.separator();
+                        render_auth_row(ui, protector_ref, COLOR_AUTH_UNINIT, "Not yet initialized. Use the steps below to set it up.");
                         ui.separator();
-                        render_auth_row(
-                            ui,
-                            COLOR_AUTH_UNINIT,
-                            "Not yet initialized. Use the steps below to set it up.",
-                        );
-                        ui.separator();
-                        let transition = initialize::render_initialize(
-                            ui,
-                            self.protector.as_ref(),
-                            workdir,
-                            &mut self.init_phase,
-                        );
+                        if !self.init_lockout_shown {
+                            self.init_lockout_shown = true;
+                            if let Some(warning) = protector_ref.lockout_status().and_then(|s| s.lockout_warning) {
+                                self.notifications.push(notify(NotificationKind::Error(warning)));
+                            }
+                        }
+                        if protector_ref.slot_management_capable() && self.selected_slot.is_none() {
+                            if let Ok(slots) = protector_ref.scan_slots() {
+                                self.selected_slot = slots.iter().find(|s| s.status == keestart_core::protector::SlotStatus::Empty).map(|s| s.base_handle);
+                            }
+                        }
+                        let t = initialize::render_initialize(ui, protector_ref, workdir, self.two_step_init, &mut self.init_phase, &mut self.pin_buf, &mut self.pin_confirm_buf, &mut self.pin_reveal, &mut self.selected_slot, &mut self.notifications);
+                        if let Some(next) = t { next_screen = Some(next); }
                         render_screen_notifications(ui, &mut self.notifications);
-                        transition
+                    }
+                    Screen::SlotManager { return_to } => {
+                        let show_select = matches!(return_to, ReturnScreen::Initialize);
+                        let ret = return_to.clone();
+                        render_title_bar(ui); ui.separator();
+                        if self.cached_slots.is_none() { self.cached_slots = protector_ref.scan_slots().ok(); }
+                        let action = slot_manager::render_slot_manager_cached(ui, protector_ref, self.cached_slots.as_ref(), &mut self.selected_slot, show_select, &mut self.pending_delete_slot, &mut self.notifications, self.active_slot_base);
+                        match action {
+                            Some(slot_manager::SlotManagerAction::SlotDeleted(_)) => {
+                                // Invalidate cache to force re-scan next frame.
+                                self.cached_slots = None;
+                            }
+                            Some(slot_manager::SlotManagerAction::ActiveSlotDestroyed) => {
+                                // Full reset + transition to Initialize.
+                                let workdir = workdir_ref.expect("workdir resolved");
+                                match perform_reset_all(protector_ref, workdir) {
+                                    Ok(()) => {
+                                        self.active_slot_base = None;
+                                        self.cached_slots = None;
+                                        self.notifications.push(notify(NotificationKind::Success(
+                                            "Active slot deleted — full reset performed. Set up again.".to_string())));
+                                        next_screen = Some(Screen::Initialize);
+                                    }
+                                    Err(e) => { self.notifications.push(notify(NotificationKind::Error(e))); }
+                                }
+                            }
+                            Some(slot_manager::SlotManagerAction::Back) => {
+                                self.cached_slots = None;
+                                next_screen = match ret {
+                                    ReturnScreen::Initialize => Some(Screen::Initialize),
+                                    ReturnScreen::Locked => Some(Screen::Locked { error: None, signing_note: None }),
+                                    ReturnScreen::Unlocked => Some(Screen::Locked { error: None, signing_note: None }),
+                                };
+                            }
+                            None => {}
+                        }
+                        render_screen_notifications(ui, &mut self.notifications);
                     }
                     Screen::Main(main) => {
-                        let workdir = self.workdir.as_ref().expect("workdir resolved when Main");
-                        let locked =
-                            unlocked::render_main(ui, self.protector.as_ref(), workdir, main);
-                        // Main screen manages its own notifications internally.
-                        if locked {
-                            Some(Screen::Locked {
-                                error: None,
-                                signing_note: None,
-                            })
-                        } else if !workdir.store_path().is_file() {
-                            Some(Screen::Initialize)
-                        } else {
-                            None
-                        }
+                        let workdir = workdir_ref.expect("workdir resolved when Main");
+                        main.cached_lockout = protector_ref.lockout_status();
+                        let locked = unlocked::render_main(ui, protector_ref, workdir, main);
+                        if main.open_slot_manager {
+                            main.open_slot_manager = false;
+                            next_screen = Some(Screen::SlotManager { return_to: ReturnScreen::Unlocked });
+                        } else if locked {
+                            self.pin_buf.clear(); self.lockout_warned = false;
+                            next_screen = Some(Screen::Locked { error: None, signing_note: None });
+                        } else if !workdir.store_path().is_file() { next_screen = Some(Screen::Initialize); }
                     }
-                };
-                if let Some(next) = transition {
-                    // Reset init phase when entering Initialize screen.
+                }
+
+                self.notifications.append(&mut notify_items);
+                if let Some(next) = next_screen {
                     if matches!(&next, Screen::Initialize) {
-                        self.init_phase = 0;
+                        self.init_phase = 0; self.pin_buf.clear(); self.pin_confirm_buf.clear();
+                        self.pin_reveal = false; self.init_lockout_shown = false;
                     }
                     self.screen = next;
                 }

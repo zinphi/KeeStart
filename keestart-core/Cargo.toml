@@ -18,6 +18,11 @@ thiserror = "2.0.19"
 uuid = "1.24.0"
 zeroize = { version = "1.9.0", features = ["derive"] }
 
+[target."cfg(all(unix, not(target_os = \"macos\")))".dependencies]
+hex = "0.4"
+tss-esapi = "7.7"
+zeroize = { version = "1.9.0", features = ["derive"] }
+
 [dev-dependencies]
 tempfile = "3.27.0"
 

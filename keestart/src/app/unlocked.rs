@@ -55,6 +55,8 @@ pub struct MainScreen {
     pub confirm_remove_target: Option<Uuid>,
     /// When `true`, the "Reset all" confirmation dialog is shown.
     pub confirm_reset: bool,
+    /// When `true`, transition to SlotManager (set by "Manage TPM Slots" button).
+    pub open_slot_manager: bool,
     /// Set to `true` by the manual Lock button or auto-lock timeout.
     /// Handled at the end of `render_main`.
     pub lock_requested: bool,
@@ -70,6 +72,8 @@ pub struct MainScreen {
     pub last_activity: std::time::Instant,
     /// Auto-lock timeout in seconds (0 = disabled, persisted in the store).
     pub timeout_secs: u64,
+    /// Cached TPM lockout status, refreshed each frame by `App`.
+    pub cached_lockout: Option<keestart_core::protector::LockoutStatus>,
 }
 
 impl MainScreen {
@@ -90,12 +94,14 @@ impl MainScreen {
             selected: None,
             confirm_remove_target: None,
             confirm_reset: false,
+            open_slot_manager: false,
             lock_requested: false,
             pending_switch: None,
             switch_phase: SwitchPhase::Idle,
             switch_target: None,
             last_activity: std::time::Instant::now(),
             timeout_secs: 60, // Default: 60-second auto-lock.
+            cached_lockout: None,
         }
     }
 
@@ -127,12 +133,14 @@ impl MainScreen {
             selected,
             confirm_remove_target: None,
             confirm_reset: false,
+            open_slot_manager: false,
             lock_requested: false,
             pending_switch: None,
             switch_phase: SwitchPhase::Idle,
             switch_target: None,
             last_activity: std::time::Instant::now(),
             timeout_secs,
+            cached_lockout: None,
         }
     }
 
@@ -142,6 +150,14 @@ impl MainScreen {
     /// event). Prevents the auto-lock from triggering.
     pub fn reset_idle(&mut self) {
         self.last_activity = std::time::Instant::now();
+    }
+
+    /// Return the cached TPM lockout status.
+    ///
+    /// This is populated each frame by `App` before calling `render_main`.
+    #[must_use]
+    pub fn lockout_status(&self) -> Option<keestart_core::protector::LockoutStatus> {
+        self.cached_lockout.clone()
     }
 }
 
@@ -200,7 +216,7 @@ pub fn render_main(
     // ── Render all sections in order ─────────────────────────────────
     render_title_bar(ui);
     ui.separator();
-    crate::app::auth_section::render_protector_row(ui, workdir, main);
+    crate::app::auth_section::render_protector_row(ui, protector, workdir, main);
     ui.separator();
     crate::app::keepassxc_section::render_keepassxc_row(ui, workdir, main);
     ui.separator();

@@ -23,8 +23,11 @@ pub mod workdir;
 // to the smallest possible function-level granularity with safety justifications;
 // the crate-level `#![deny]` is intentionally relaxed nowhere else.
 // The macOS Secure Enclave backend uses only safe wrappers (security-framework v3).
+// The Linux TPM2+PIN backend uses a closure-based RefCell pattern — 100% safe.
 #[cfg(target_os = "macos")]
 pub mod mac_secure_enclave;
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "windows")))]
+pub mod tpm_pin;
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 pub mod windows_hello;

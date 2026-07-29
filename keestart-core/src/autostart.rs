@@ -181,11 +181,12 @@ mod platform {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        // Build a minimal desktop entry file.
+        // Build a minimal desktop entry file with icon reference.
         let contents = format!(
             "[Desktop Entry]\n\
 Type=Application\n\
 Name=KeeStart\n\
+Icon=keestart\n\
 Exec={}\n\
 X-GNOME-Autostart-enabled=true\n",
             exe_path.display(),

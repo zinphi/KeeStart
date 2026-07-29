@@ -156,13 +156,24 @@ pub fn render_confirm_reset(
 ) {
     ui.separator();
 
-    // Step 1: Show the "Reset all" button (always visible).
-    let reset = ui
-        .button("\u{26A0}\u{FE0F} Reset all")
-        .on_hover_text("Delete ALL locally stored secrets. Your .kdbx files are NOT touched.");
-    if reset.clicked() {
-        main.confirm_reset = true;
-    }
+    // Step 1: Show the "Reset all" button and "Manage TPM Slots" (always visible).
+    ui.horizontal(|ui| {
+        let reset = ui
+            .button("\u{26A0}\u{FE0F} Reset all")
+            .on_hover_text("Delete ALL locally stored secrets. Your .kdbx files are NOT touched.");
+        if reset.clicked() {
+            main.confirm_reset = true;
+        }
+
+        if protector.slot_management_capable()
+            && ui
+                .button("Manage TPM Slots")
+                .on_hover_text("View and manage TPM persistent handle slots.")
+                .clicked()
+        {
+            main.open_slot_manager = true;
+        }
+    });
 
     // Step 2: If not confirmed yet, stop here.
     if !main.confirm_reset {

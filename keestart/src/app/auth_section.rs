@@ -5,6 +5,7 @@
 
 use eframe::egui;
 
+use keestart_core::protector::Protector;
 use keestart_core::secret::master_secret_to_password;
 use keestart_core::workdir::Workdir;
 
@@ -15,7 +16,12 @@ use crate::app::unlocked::MainScreen;
 ///
 /// The timeout is a numeric text field. Enter 0 to disable auto-lock (infinite).
 /// Non-zero values are clamped to 30..=900 on blur.
-pub fn render_protector_row(ui: &mut egui::Ui, workdir: &Workdir, main: &mut MainScreen) {
+pub fn render_protector_row(
+    ui: &mut egui::Ui,
+    protector: &dyn Protector,
+    workdir: &Workdir,
+    main: &mut MainScreen,
+) {
     let is_unlocked = main.unlocked.is_some();
     let auth_color = if is_unlocked {
         COLOR_AUTH_UNLOCKED
@@ -23,8 +29,9 @@ pub fn render_protector_row(ui: &mut egui::Ui, workdir: &Workdir, main: &mut Mai
         COLOR_AUTH_LOCKED
     };
 
+    let lockout = main.lockout_status();
     let tooltip = if is_unlocked {
-        protector_tooltip_unlocked()
+        protector_tooltip_unlocked(protector, lockout)
     } else {
         "Locked. Authenticate to unlock the private store.".to_string()
     };
@@ -34,7 +41,7 @@ pub fn render_protector_row(ui: &mut egui::Ui, workdir: &Workdir, main: &mut Mai
     ui.horizontal(|ui| {
         // ── Protector backend name (colored) ─────────────────────
         ui.label("Auth:");
-        let resp = ui.colored_label(auth_color, protector_full_label());
+        let resp = ui.colored_label(auth_color, protector_full_label(protector));
         resp.on_hover_text(tooltip);
 
         // ── Lock button + auto-lock timeout (only when unlocked) ──

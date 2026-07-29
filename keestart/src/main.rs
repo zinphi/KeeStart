@@ -104,6 +104,9 @@ fn run_login_open() {
     let protector = protector::make_protector();
     log(&workdir, "keestart --open: protector created");
 
+    // ── Step 2b: Collect PIN on Linux (no-op on other platforms) ─
+    protector::prompt_pin_for_login(&*protector);
+
     // ── Step 3: Read and parse the sealed blob from disk ─────────
     let sealed = match (|| -> Result<_, String> {
         let bytes = workdir

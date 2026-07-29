@@ -11,6 +11,20 @@
 
 use crate::secret::MasterSecret;
 
+/// Information about the TPM's Dictionary Attack lockout state.
+#[derive(Debug, Clone)]
+pub struct LockoutStatus {
+    /// How many wrong attempts remain before DA lockout triggers.
+    pub remaining_attempts: u32,
+    /// The total number of allowed attempts before lockout.
+    pub max_attempts: u32,
+    /// The lockout recovery time in seconds, if the chip reports it.
+    pub recovery_time_secs: Option<u32>,
+    /// A security warning, shown during initialization if the Lockout
+    /// hierarchy was already locked by another service (see plan.md).
+    pub lockout_warning: Option<String>,
+}
+
 /// Fixed, deterministic per-user Protector key identifier.
 ///
 /// Intentionally NOT derived from a hostname or machine id: the working
@@ -20,7 +34,9 @@ use crate::secret::MasterSecret;
 pub const KEY_ID: &str = "org.keestart.store";
 
 /// Current sealed-blob wire format version.
-const BLOB_FORMAT_VERSION: u8 = 1;
+/// v1: [version][tag][TpmsContext bytes] (context_save approach, deprecated)
+/// v2: [version][tag][base_handle u32 LE] (persistent handle approach)
+const BLOB_FORMAT_VERSION: u8 = 2;
 
 /// Which hardware-backed mechanism sealed a given blob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,13 +93,29 @@ pub enum ProtectorError {
     /// than fall back to a software KDF.
     #[error("no usable hardware-backed authentication mechanism is available")]
     Unavailable,
-    /// The auth prompt was cancelled or failed (wrong PIN/biometric, or the
-    /// hardware is in a DA-lockout cooldown).
-    #[error("hardware-backed authentication failed or was cancelled")]
+    /// The auth prompt was cancelled or the wrong PIN/biometric was provided.
+    #[error("hardware-backed authentication failed: wrong PIN or cancelled")]
     AuthFailed,
+    /// The TPM has entered Dictionary Attack lockout. The sealed secret is
+    /// NOT destroyed — authentication will work again after the lockout
+    /// period expires (typically 60–600 seconds, reboot-persistent).
+    #[error(
+        "TPM is in Dictionary Attack lockout — wait for the lockout period to expire and try again"
+    )]
+    Lockout,
     /// A sealed blob was malformed, truncated, or produced by a different backend.
     #[error("sealed blob is malformed or was not produced by this backend")]
     InvalidBlob,
+    /// The TPM device exists but the process does not have permission to access
+    /// it. The binary needs the `cap_dac_override` capability set (or the user
+    /// needs to be a member of the `tss` group).
+    #[error(
+        "TPM device exists but is not accessible.\n\
+         Grant access by running (once after each update):\n\
+         sudo setcap cap_dac_override=ep {}",
+        std::env::current_exe().unwrap_or_default().display(),
+    )]
+    PrivilegeRequired,
     /// An underlying platform API call failed.
     #[error("Protector backend error: {0}")]
     Backend(String),
@@ -150,6 +182,65 @@ impl SealedBlob {
     }
 }
 
+/// What kind of user interaction the protector needs for authentication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthPromptKind {
+    /// No user input needed in the GUI — the OS handles the prompt natively
+    /// (e.g. Windows Hello biometric/PIN dialog, macOS Touch ID / passcode).
+    OsProvided,
+    /// The GUI must show a PIN text field and pass the value via `set_pin()`
+    /// before calling `provision()`, `wrap()`, or `unseal()`.
+    Pin,
+}
+
+/// Decoded marker information from a primary key's authPolicy digest.
+/// Currently only populated by the Linux TPM backend, but defined here
+/// as part of the platform-neutral Protector API.
+#[derive(Debug, Clone)]
+pub struct MarkerInfo {
+    /// Marker layout version (currently 1).
+    pub version: u8,
+    /// Flags bitmap: bit 0 = provisioned, bit 1 = sealed, bit 2 = lockout_set.
+    pub flags: u8,
+    /// Machine-id derived tag for detecting orphaned slots.
+    pub system_tag: u32,
+    /// Unix epoch seconds when the slot was provisioned.
+    pub timestamp: u64,
+    /// UID-derived tag for per-user slot disambiguation.
+    pub user_tag: u16,
+}
+
+/// Status of a TPM persistent handle pair (base+0 = primary, base+1 = sealed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotStatus {
+    /// Both handles are free.
+    Empty,
+    /// KeeStart primary key exists, but sealed KeyedHash not yet created.
+    Provisioned,
+    /// Both primary key and sealed KeyedHash exist (fully set up).
+    Sealed,
+    /// KeeStart slot but created under a different OS install (system_tag mismatch).
+    Orphaned,
+    /// KeeStart slot but created by a different user (user_tag mismatch).
+    OtherUser,
+    /// Handle occupied but not a KeeStart key (no marker in authPolicy).
+    OccupiedOther,
+    /// Looks like an old KeeStart RSA storage key from before authPolicy markers.
+    /// RSA restricted decryption key with empty authPolicy — likely pre-marker KeeStart.
+    LegacyKeeStart,
+}
+
+/// Decoded information about a single TPM slot (pair of persistent handles).
+#[derive(Debug, Clone)]
+pub struct SlotInfo {
+    /// The base persistent handle (primary key at base+0, sealed at base+1).
+    pub base_handle: u32,
+    /// Current status of the slot.
+    pub status: SlotStatus,
+    /// Marker metadata decoded from the primary key's authPolicy, if it's a KeeStart slot.
+    pub marker: Option<MarkerInfo>,
+}
+
 /// A hardware-backed mechanism that wraps/unwraps the store's master secret,
 /// gating every unwrap behind mandatory, anti-hammered user authentication.
 ///
@@ -191,6 +282,77 @@ pub trait Protector {
     /// # Errors
     /// Returns [`ProtectorError::Backend`] on a platform API failure.
     fn delete(&self, key_id: &str) -> Result<(), ProtectorError>;
+
+    /// Set a PIN for the next auth-gated operation (Linux TPM2+PIN only).
+    ///
+    /// On platforms where the auth prompt is handled internally by the OS
+    /// (Windows Hello, macOS Touch ID / passcode), this is a no-op. On
+    /// Linux, the PIN collected from the user (via terminal or GUI) is
+    /// handed to the backend here before `provision`, `wrap`, or `unwrap`.
+    fn set_pin(&self, _pin: secrecy::SecretString) {
+        // Default: no-op for backends that handle auth internally.
+    }
+
+    /// Query the TPM's Dictionary Attack lockout status (Linux TPM2+PIN only).
+    ///
+    /// Returns `None` on other platforms or if the TPM is unreachable.
+    fn lockout_status(&self) -> Option<LockoutStatus> {
+        None
+    }
+
+    /// Human-readable name for this protector backend (e.g. "TPM 2.0 + PIN").
+    fn display_name(&self) -> &'static str;
+
+    /// What kind of auth prompt this backend requires.
+    fn auth_prompt_kind(&self) -> AuthPromptKind;
+
+    /// Whether initialization needs two separate steps (provision then wrap).
+    ///
+    /// Returns `true` for Windows Hello (two auth prompts), `false` for
+    /// macOS (no prompt) and Linux TPM (same PIN reused).
+    fn needs_two_step_init(&self) -> bool;
+
+    /// Label for the first setup step (or the single step on platforms
+    /// where `needs_two_step_init()` is false).
+    fn step1_label(&self) -> &'static str;
+
+    /// Tooltip for the first setup step.
+    fn step1_tooltip(&self) -> &'static str;
+
+    /// Label for the second setup step (or the single-step explanation).
+    fn step2_label(&self) -> &'static str;
+
+    /// Tooltip for the second setup step (or the single-step explanation).
+    fn step2_tooltip(&self) -> &'static str;
+
+    /// Detailed security explanation describing the hardware binding,
+    /// brute-force resistance, and anti-hammering mechanism.
+    fn threat_description(&self) -> &'static str;
+
+    /// Description shown during single-step initialization explaining
+    /// what will happen when the user clicks the setup button.
+    fn single_step_description(&self) -> &'static str;
+
+    /// Whether this backend supports slot management (TPM Manager UI).
+    /// Only Linux TPM returns `true`.
+    fn slot_management_capable(&self) -> bool {
+        false
+    }
+
+    /// Scan all available TPM persistent handle pairs and return their status.
+    /// Returns an empty vector for non-TPM backends.
+    fn scan_slots(&self) -> Result<Vec<SlotInfo>, ProtectorError> {
+        Ok(vec![])
+    }
+
+    /// Set a preferred slot base handle for the next `provision()` call.
+    /// If set, `provision()` uses this handle instead of auto-scanning.
+    fn set_preferred_slot(&self, _base_handle: u32) {}
+
+    /// Delete a specific slot by evicting base+0 and base+1.
+    fn delete_slot(&self, _base_handle: u32) -> Result<(), ProtectorError> {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -289,6 +451,34 @@ mod tests {
         fn delete(&self, _key_id: &str) -> Result<(), ProtectorError> {
             *self.provisioned.borrow_mut() = false;
             Ok(())
+        }
+
+        fn display_name(&self) -> &'static str {
+            "Fake Protector"
+        }
+        fn auth_prompt_kind(&self) -> AuthPromptKind {
+            AuthPromptKind::Pin
+        }
+        fn needs_two_step_init(&self) -> bool {
+            false
+        }
+        fn step1_label(&self) -> &'static str {
+            "Create a test key"
+        }
+        fn step1_tooltip(&self) -> &'static str {
+            "Creates a test key"
+        }
+        fn step2_label(&self) -> &'static str {
+            "Seal the master secret"
+        }
+        fn step2_tooltip(&self) -> &'static str {
+            "Seals the master secret"
+        }
+        fn threat_description(&self) -> &'static str {
+            "Software-only test protector."
+        }
+        fn single_step_description(&self) -> &'static str {
+            "Sets up software protection in one step."
         }
     }
 

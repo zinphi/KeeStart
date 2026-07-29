@@ -278,14 +278,31 @@ pub use sysinfo::Pid;
 /// Used by the GUI's switch-active-DB flow and by its passive "currently
 /// open: <title>" status indicator (see plan.md). Never used by
 /// `keestart --open`, which never needs to discover or touch other processes.
+///
+/// On Linux, matches by process name (`keepassxc`) first because reading
+/// `/proc/<pid>/exe` requires `CAP_SYS_PTRACE` or `ptrace_scope=0` on
+/// modern kernels (which may not be available). Falls back to full executable
+/// path comparison when `exe()` succeeds.
 #[must_use]
 pub fn is_running(keepassxc_path: &Path) -> Option<Pid> {
     let mut system = sysinfo::System::new_all();
     system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+
     system
         .processes()
         .values()
         .find(|process| {
+            // On Linux, match by process name only — reading /proc/<pid>/exe
+            // requires CAP_SYS_PTRACE or ptrace_scope=0 which is rarely available.
+            // The name check is reliable (reads /proc/<pid>/comm) and there is
+            // exactly one main KeePassXC binary named "keepassxc".
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                if process.name() == std::ffi::OsStr::new("keepassxc") {
+                    return true;
+                }
+            }
+            // On macOS and Windows, compare executable paths.
             process
                 .exe()
                 .is_some_and(|exe| same_executable(exe, keepassxc_path))

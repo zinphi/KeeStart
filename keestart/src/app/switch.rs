@@ -107,7 +107,7 @@ pub fn tick_switch(workdir: &Workdir, main: &mut MainScreen) {
         main.switch_phase = SwitchPhase::Idle;
         main.switch_target = None;
         main.notifications.push(notify(NotificationKind::Error(
-            "KeePassXC did not close in time — close it manually and retry".to_string(),
+            "KeePassXC did not close in time.\nClose it manually and retry.".to_string(),
         )));
     }
 }
@@ -142,7 +142,7 @@ fn spawn_target(_workdir: &Workdir, main: &mut MainScreen, target: &SwitchTarget
         Err(e) => {
             main.notifications
                 .push(notify(NotificationKind::Error(format!(
-                    "Failed to relaunch KeePassXC: {e}"
+                    "Failed to relaunch KeePassXC:\n{e}"
                 ))));
         }
     }

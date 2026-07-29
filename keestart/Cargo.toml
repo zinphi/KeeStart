@@ -17,6 +17,7 @@ egui = "0.35.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 keestart-core = { path = "../keestart-core" }
 rfd = "0.17.2"
+secrecy = "0.10.3"
 uuid = "1.24.0"
 zeroize = "1.9.0"
 
@@ -24,6 +25,9 @@ zeroize = "1.9.0"
 icns = "0.4"
 ico = "0.5"
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target."cfg(all(unix, not(target_os = \"macos\")))".dependencies]
+rpassword = "7.3"
 
 [package.metadata.bundle]
 name = "keestart"

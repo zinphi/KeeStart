@@ -142,6 +142,34 @@ mod tests {
         fn delete(&self, _key_id: &str) -> Result<(), ProtectorError> {
             Ok(())
         }
+
+        fn display_name(&self) -> &'static str {
+            "Fake Protector"
+        }
+        fn auth_prompt_kind(&self) -> crate::protector::AuthPromptKind {
+            crate::protector::AuthPromptKind::Pin
+        }
+        fn needs_two_step_init(&self) -> bool {
+            false
+        }
+        fn step1_label(&self) -> &'static str {
+            "Create a test key"
+        }
+        fn step1_tooltip(&self) -> &'static str {
+            "Creates a test key"
+        }
+        fn step2_label(&self) -> &'static str {
+            "Seal the master secret"
+        }
+        fn step2_tooltip(&self) -> &'static str {
+            "Seals the master secret"
+        }
+        fn threat_description(&self) -> &'static str {
+            "Software-only test protector."
+        }
+        fn single_step_description(&self) -> &'static str {
+            "Sets up software protection in one step."
+        }
     }
 
     /// Create a temporary working directory with a store containing one entry.
