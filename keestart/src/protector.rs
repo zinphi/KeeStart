@@ -104,9 +104,23 @@ pub fn ensure_ready(args: &[String]) {
         // exec the .app's binary instead so SEP key persistence works.
         crate::macos_cert::reroute_to_signed_app_if_available();
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "windows")))]
     {
-        let _ = args; // No-op on non-macOS platforms.
+        // On Linux, check TPM availability and permissions before the GUI
+        // or --open mode tries to use the protector. If the check fails,
+        // show a clear error and exit rather than confusing TPM errors later.
+        if let Err(msg) = crate::platform::check_environment() {
+            eprintln!("keestart: environment check: {msg}");
+            std::process::exit(1);
+        }
+        let _ = args;
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        all(unix, not(target_os = "macos"), not(target_os = "windows"))
+    )))]
+    {
+        let _ = args; // No-op on Windows.
     }
 }
 

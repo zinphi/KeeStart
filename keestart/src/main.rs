@@ -22,6 +22,7 @@ use keestart_core::secret::master_secret_to_password;
 use keestart_core::workdir::Workdir;
 
 pub mod app;
+mod platform;
 mod protector;
 
 #[cfg(target_os = "macos")]
