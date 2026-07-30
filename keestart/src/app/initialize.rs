@@ -250,34 +250,6 @@ fn render_single_step_init(
     transition
 }
 
-/// Provision a key, generate a master secret, seal it, and create the store.
-/// Used by single-step init (Linux/macOS).
-#[allow(dead_code)]
-fn provision_and_seal(
-    protector: &dyn Protector,
-    workdir: &Workdir,
-    pin_buf: &mut String,
-    pin_confirm_buf: &mut String,
-    pin_reveal: &mut bool,
-    selected_slot: Option<u32>,
-) -> Result<crate::app::unlocked::MainScreen, String> {
-    let pin = pin_buf.trim();
-
-    // Apply selected slot before provision.
-    if let Some(slot) = selected_slot {
-        protector.set_preferred_slot(slot);
-    }
-
-    protector.set_pin(secrecy::SecretString::from(pin.to_string()));
-    protector
-        .provision(KEY_ID)
-        .map_err(|e| format!("Key creation failed: {e}"))?;
-
-    // Re-set PIN before wrap (consumed by provision).
-    protector.set_pin(secrecy::SecretString::from(pin.to_string()));
-    complete_seal_and_store(protector, workdir, pin_buf, pin_confirm_buf, pin_reveal)
-}
-
 /// Blocking TPM provision + seal for use after the Working screen.
 /// The caller must have already called `set_pin` and `set_preferred_slot`.
 pub fn provision_and_seal_thread(

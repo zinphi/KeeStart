@@ -119,8 +119,12 @@ pub enum Screen {
 #[derive(Clone)]
 pub enum ReturnScreen {
     Initialize,
+    /// Returns to the locked/auth screen. Also used when entering Slot Manager
+    /// from the Unlocked (Main) screen: the store is intentionally locked (master
+    /// secret zeroized, PIN buffers cleared) before entering slot administration.
+    /// Re-authentication is required to return — this is safe because all secrets
+    /// are destroyed, avoiding the complexity of reconstructing MainScreen state.
     Locked,
-    Unlocked,
 }
 
 impl App {
@@ -275,8 +279,10 @@ impl eframe::App for App {
                         if self.active_slot_base.is_none() && workdir.sealed_blob_path().is_file() {
                             if let Ok(bytes) = std::fs::read(workdir.sealed_blob_path()) {
                                 if let Ok(blob) = keestart_core::protector::SealedBlob::from_bytes(&bytes) {
-                                    if blob.payload().len() == 4 {
-                                        self.active_slot_base = Some(u32::from_le_bytes(blob.payload()[0..4].try_into().unwrap()));
+                                    if let Some(slot_bytes) = blob.payload().get(0..4) {
+                                        if let Ok(arr) = <[u8; 4]>::try_from(slot_bytes) {
+                                            self.active_slot_base = Some(u32::from_le_bytes(arr));
+                                        }
                                     }
                                 }
                             }
@@ -301,14 +307,7 @@ impl eframe::App for App {
                                     Ok(main) => { self.pin_buf.clear(); self.pin_reveal = false; next_screen = Some(Screen::Main(main)); }
                                     Err(e) => {
                                         notify_items.push(notify(NotificationKind::Error(format!("Unlock failed:\n{e}"))));
-                                        if let Some(ls) = protector_ref.lockout_status() {
-                                            if ls.remaining_attempts <= 3 {
-                                                let recovery = ls.recovery_time_secs.map_or("a period of time".to_string(), |s| format!("{s}s"));
-                                                notify_items.push(notify(NotificationKind::Error(format!(
-                                                    "Only {} attempt{} remain before DA lockout!\nYou will be locked out for {recovery}.\nDouble-check your PIN.",
-                                                    ls.remaining_attempts, if ls.remaining_attempts == 1 { "" } else { "s" }))));
-                                            }
-                                        }
+                                        maybe_warn_lockout(protector_ref, &mut notify_items, &mut self.lockout_warned);
                                         *error = Some(e);
                                     }
                                 }
@@ -351,16 +350,8 @@ impl eframe::App for App {
                             });
                         }
 
-                        if error.is_none() && !self.lockout_warned {
-                            if let Some(ls) = protector_ref.lockout_status() {
-                                if ls.remaining_attempts <= 3 && ls.remaining_attempts > 0 {
-                                    self.lockout_warned = true;
-                                    let recovery = ls.recovery_time_secs.map_or("a period of time".to_string(), |s| format!("{s}s"));
-                                    self.notifications.push(notify(NotificationKind::Error(format!(
-                                        "Only {} attempt{} remain before DA lockout!\nYou will be locked out for {recovery}.\nDouble-check your PIN.",
-                                        ls.remaining_attempts, if ls.remaining_attempts == 1 { "" } else { "s" }))));
-                                }
-                            }
+                        if error.is_none() {
+                            maybe_warn_lockout(protector_ref, &mut self.notifications, &mut self.lockout_warned);
                         }
                         render_screen_notifications(ui, &mut self.notifications);
                     }
@@ -414,7 +405,6 @@ impl eframe::App for App {
                                 next_screen = match ret {
                                     ReturnScreen::Initialize => Some(Screen::Initialize),
                                     ReturnScreen::Locked => Some(Screen::Locked { error: None, signing_note: None }),
-                                    ReturnScreen::Unlocked => Some(Screen::Locked { error: None, signing_note: None }),
                                 };
                             }
                             None => {}
@@ -427,7 +417,9 @@ impl eframe::App for App {
                         let locked = unlocked::render_main(ui, protector_ref, workdir, main);
                         if main.open_slot_manager {
                             main.open_slot_manager = false;
-                            next_screen = Some(Screen::SlotManager { return_to: ReturnScreen::Unlocked });
+                            // Slot Manager entry from Unlocked intentionally redirects to
+                            // Locked on return — see ReturnScreen::Locked doc comment.
+                            next_screen = Some(Screen::SlotManager { return_to: ReturnScreen::Locked });
                         } else if locked {
                             self.pin_buf.clear(); self.lockout_warned = false;
                             next_screen = Some(Screen::Locked { error: None, signing_note: None });

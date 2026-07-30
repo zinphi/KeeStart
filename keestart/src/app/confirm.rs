@@ -10,14 +10,6 @@ use crate::app::common::*;
 use crate::app::switch;
 use crate::app::unlocked::MainScreen;
 
-/// Helper to create a notification.
-fn notify(kind: NotificationKind) -> Notification {
-    Notification {
-        kind,
-        created_at: std::time::Instant::now(),
-    }
-}
-
 /// Render the inline "Confirm remove" warning (orange) when the user
 /// clicks "Remove" on an entry in the entry list.
 ///

@@ -248,3 +248,31 @@ pub fn perform_reset_all(
     remove_file_if_exists(&workdir.sealed_blob_path())?;
     Ok(())
 }
+
+/// Push a DA lockout warning notification when fewer than 3 attempts remain.
+///
+/// Called both on the Locked screen (on unlock failure) and on the Locked
+/// screen's initial paint when lockout status is available. The `warned`
+/// flag prevents duplicate warnings within the same session.
+pub fn maybe_warn_lockout(
+    protector: &dyn Protector,
+    notifications: &mut Vec<Notification>,
+    warned: &mut bool,
+) {
+    if *warned {
+        return;
+    }
+    if let Some(ls) = protector.lockout_status() {
+        if ls.remaining_attempts <= 3 && ls.remaining_attempts > 0 {
+            *warned = true;
+            let recovery = ls
+                .recovery_time_secs
+                .map_or("a period of time".to_string(), |s| format!("{s}s"));
+            notifications.push(notify(NotificationKind::Error(format!(
+                "Only {} attempt{} remain before DA lockout!\nYou will be locked out for {recovery}.\nDouble-check your PIN.",
+                ls.remaining_attempts,
+                if ls.remaining_attempts == 1 { "" } else { "s" },
+            ))));
+        }
+    }
+}

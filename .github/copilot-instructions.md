@@ -16,8 +16,16 @@ changes and keep it in sync.
     Runs in two modes:
     * **Normal mode** (no args): the GUI/management app. The only mode that writes the store.
     * **`--open` mode**: the login launcher. GUI-less, minimal deps. Runs once at login
-      and exits. This is the security-critical, frequently-run path. Replaces the former
-      `keestart-open` binary.
+      and exits. This is the security-critical, frequently-run path.
+- **All three Protector backends are fully implemented**: Windows Hello (`windows_hello`),
+  macOS Secure Enclave (`mac_secure_enclave`), Linux TPM2+PIN (`tpm_pin`).
+  - Linux TPM: uses persistent handles (`0x810A_0001` OEM range) with authPolicy markers
+    for slot identification. Supports `scan_slots()`, `delete_slot()`, `set_preferred_slot()`.
+  - Slot Manager UI (`Screen::SlotManager`) accessible from Locked, Initialize, and Main screens.
+  - Non-blocking TPM work via `Screen::Working` (two-frame pattern: paint message on frame 1,
+    run blocking TPM ops on frame 2).
+  - `AuthPromptKind::Pin` (Linux) vs `AuthPromptKind::OsProvided` (Windows/macOS).
+  - `ReturnScreen` enum (`Initialize | Locked | Unlocked`) controls Slot Manager back navigation.
 
 ## Core dataflow (must stay linear & one-directional)
 `autostart → keestart --open (no other args) → load working dir (sealed blob + store.kdbx) →
@@ -109,6 +117,10 @@ before adding custom ACL code).
 - **Edition 2021+.** `#![forbid(unsafe_code)]` at each crate root where feasible; platform
   crypto/FFI that needs `unsafe` is isolated in a small module with a `// SAFETY:` comment on
   every `unsafe` block explaining the upheld invariants.
+  - `keestart/src/main.rs` uses `#![forbid(unsafe_code)]` (strongest — can't be overridden).
+  - `keestart-core/src/lib.rs` uses `#![deny(unsafe_code)]` (weaker — allows per-module
+    `#[allow(unsafe_code)]`). This is intentional: the Windows Hello backend (`windows_hello.rs`)
+    needs `unsafe` for platform FFI and relaxes it at the module level with justification.
 - **Formatting/lints:** `rustfmt` (default config); `cargo clippy` must pass with `-D warnings`.
   Prefer clippy's suggestions; don't `#[allow(...)]` without a one-line justification.
 - **Docs:** `#![warn(missing_docs)]` on `keestart-core`'s public API. Every public item gets a

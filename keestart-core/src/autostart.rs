@@ -187,7 +187,7 @@ mod platform {
 Type=Application\n\
 Name=KeeStart\n\
 Icon=keestart\n\
-Exec={}\n\
+Exec={} --open\n\
 X-GNOME-Autostart-enabled=true\n",
             exe_path.display(),
         );

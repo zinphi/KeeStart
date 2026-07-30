@@ -234,12 +234,17 @@ Per-OS realization (`Protector` trait, one backend each):
   On macOS, if the process is running from a bare (unsigned/session-only) binary but a
   signed `.app` bundle exists in the same directory, `main.rs`'s
   `reroute_to_signed_app_if_available` automatically execs the `.app` binary instead.
-- Linux: **TPM2 seal + auth-value PIN** (`tss-esapi`), relying on TPM DA lockout — this is
-  the tool's own short PIN (like `systemd-cryptenroll --tpm2-with-pin`). KeeStart sets the
+- Linux: **TPM2 seal + auth-value PIN** (`tss-esapi`), relying on TPM DA lockout — **DONE**
+  (`keestart-core::tpm_pin`). This is the tool's own short PIN (like
+  `systemd-cryptenroll --tpm2-with-pin`). Uses **persistent TPM handles** (`0x810A_0001`
+  range, upper OEM area) instead of `context_save`/`context_load` to survive firmware
+  updates. The primary RSA 2048-bit storage key at base+0 carries a 32-byte authPolicy
+  digest with a KeeStart marker (`"KeSt"` magic, version, flags, system_tag, timestamp,
+  user_tag) that enables slot identification and slot management. The sealed KeyedHash at
+  base+1 holds the master secret gated by the user's auth-value PIN. KeeStart sets the
   DA policy explicitly at provision time (`maxTries`/`recoveryTime`/`lockoutRecoveryTime`
   via `TPM2_DictionaryAttackParameters`) rather than relying on vendor defaults — fixed
-  values, no home-grown exponential escalation (see above). **NOT YET IMPLEMENTED** —
-  Linux currently uses a `NoProtectorAvailable` stub that always fails closed.
+  values, no home-grown exponential escalation (see above).
 
 HARD REQUIREMENT: a usable TPM 2.0 / Secure Enclave is REQUIRED. If none is present (old
 desktop, VM without vTPM, etc.) the tool REFUSES to enable auto-open (no software-KDF short
@@ -289,74 +294,78 @@ merged into `keestart --open`:
     action from the login path (fail before fallback).
 
 Screens (state machine in `Screen` enum):
-- `Screen::Fatal` — unrecoverable error (workdir resolution failure, etc.)
-- `Screen::Refused` — no hardware-backed auth available (TPM/SEP absent)
-- `Screen::Locked` — store exists, needs unlock (calls `protector.unwrap`)
-- `Screen::Initialize` — guided first-run setup with two-step init (① provision TPM key,
-   ② seal master secret). Each step is a separate "Authenticate" button with its own
-   tooltip. After completion, store is in memory and transitions to `Screen::Main`.
-- `Screen::Main(Box<MainScreen>)` — the management screen
+- `Screen::Fatal(String)` — unrecoverable error (workdir resolution failure, provisioning failure, etc.)
+- `Screen::Refused(String)` — no hardware-backed auth available (TPM/SEP absent or not accessible)
+- `Screen::Locked { error, signing_note }` — store exists, needs unlock (calls `protector.unwrap`)
+- `Screen::Initialize` — guided first-run setup with per-platform init flow. On Linux TPM
+  (single-step): PIN fields + "Set up" button → `Screen::Working`. On Windows Hello (two-step):
+  step ① "Create key" → step ② "Seal" → `Screen::Main`. On macOS SEP: "Set up" button.
+- `Screen::Working(String)` — non-blocking TPM work screen. The message is painted on frame 1;
+  on frame 2, the actual blocking TPM provisioning/sealing runs via `tpm_work_pending` flag.
+  On success → `Screen::Main`; on failure → `Screen::Fatal`.
+- `Screen::SlotManager { return_to: ReturnScreen }` — TPM persistent handle slot management
+  (Linux only). Shows all scanned slots with status, timestamps, system/user tags. Supports
+  selecting empty slots for provisioning, overriding occupied KeeStart slots, and deleting
+  slots with inline confirmation dialogs. Back returns to the caller screen.
+- `Screen::Main(Box<MainScreen>)` — the management screen (entries, KeePassXC path, autostart,
+  inactivity timeout, reset-all, confirmations for remove/switch/reset).
+
+`ReturnScreen` enum (controls where "Back" from Slot Manager returns):
+- `ReturnScreen::Initialize` — returns to the setup wizard
+- `ReturnScreen::Locked` — returns to the locked/auth screen. Also used when entering Slot
+  Manager from the Unlocked screen: the store is intentionally locked (master secret zeroized,
+  PIN buffers cleared) when transitioning to Slot Manager from Main. This is safe — all secrets
+  are destroyed before entering slot administration. Re-authentication is required to return.
 
 Dataflow is linear and one-directional (no IPC, no sockets, no network, no plugins):
 autostart → keestart --open → [Protector auth] → keepass read → spawn keepassxc → exit.
 
-Modules (all in `keestart-core` unless noted):
-- `kdbx` — create/open `store.kdbx` (KDBX4 + Argon2id, modest KDF cost), a **flat list** of
-  main-DB entries (no group hierarchy — KeePassXC never reads this file, so there's no
-  reason to exercise `keepass`-rs's group-handling code at all), plus the reserved SETTINGS
-  record (keepassxc path, schema version, single `active_entry: Option<Uuid>` pointer — not
-  keyed by hostname, since the store is per-machine and never roams; see Confirmed
-  decisions).
-  Add/update/remove entries; reject duplicate main-DB paths at Add time (same absolute path
-  added twice is almost certainly a user mistake); open+verify a main DB. Uses `keepass`.
-  When adding the FIRST entry ever on a fresh install, mark it active automatically
-  (obvious default, avoids an extra manual step).
-  When REMOVING the active entry, clear `active_entry` too — never leave a dangling UUID
-  reference in the settings record.
-- `workdir` — own the tool-managed working dir (per-OS data dir; `KEESTART_HOME` test
-  override): resolve/create it, enforce perms (dir 0700, files 0600 / restrictive ACL on
-  Windows — confirm default `%LOCALAPPDATA%` NTFS perms aren't already sufficient before
-  adding custom ACL code), expose the two fixed paths (`store.kdbx`, sealed blob), and
-  read/write the sealed blob (safe: TPM/SEP-wrapped; no `keyring`). GUI writes;
-  `keestart --open` only reads. (GUI-vs-login-launcher concurrent access to `store.kdbx` is
-  accepted as a low-probability race — writes only happen on rare, explicit user actions,
-  not worth an advisory file lock.)
-- `protector` — ONE backend per OS {WindowsHello, MacSecureEnclave, TpmPin}: `provision`
-  (create device key), `wrap` (seal a secret with that key), `unwrap` (auth-gated),
-  `delete` (deprovision on Reset), `capability` probe (TPM/SEP present) — absent ⇒ refuse.
-  Fixed deterministic key id (`KEY_ID`). The GUI runs this probe on first launch, before
-  any Add-DB UI is shown, so an unsupported machine is told clearly and immediately (fail
-  fast, not after data entry).
-  TpmPin's `provision` also sets the TPM lockout-hierarchy auth to a random, immediately
-  discarded value (never retained) so DA lockout can only ever be cleared by waiting out
-  `recoveryTime` — not by KeeStart, an admin, or anyone else (see Protection model).
-  Also provides `is_persistent()` (whether the key survives process restarts) and
-  `ensure_persistence_known()` (probe early to determine persistence before any real
-  key operations). macOS overrides this to try a DataProtectionKeychain probe key.
-- `pwgen` — CSPRNG (OsRng) 256-bit master secret for `store.kdbx`.
-- (No `config` module/file.) Settings live in `store.kdbx` (via `kdbx`); autostart status
-  is queried live from the OS (via `autostart`).
-- `autostart` — per-OS login-item register/deregister (cfg(target_os)). **DONE**:
-  Windows Run key, Linux .desktop, macOS LaunchAgent (with `--open` flag).
-- `secret` — `secrecy`/`zeroize` wrappers; redacted logging.
-- `keepassxc` — resolve+validate the keepassxc absolute path (PATH + known dirs + override)
-  and spawn it (`--pw-stdin`, optional `--keyfile`), piping the password via stdin ONLY;
-  also owns `--lock` invocation (`lock`, `lock_with_timeout`), the per-OS graceful-terminate
-  primitive (`graceful_terminate`, `request_close` — SIGTERM on Unix; `WM_CLOSE` on
-  Windows), and process discovery (`is_running`, `is_running_by_pid`). Used only by the
-  GUI's switch/close flow; `keestart --open` never calls these. Isolates the
-  security-critical process launch/lifecycle logic.
-- `handover` — the one-shot open logic (unwrap → open store → resolve this host's active
-  entry → single `keepassxc` spawn), shared by `keestart --open` and the GUI's initial
-  "Open now". The Switch active DB flow (below) is GUI-only and layers on top of this, not
-  inside it — `keestart --open` never switches anything.
-- GUI screens live in the `keestart` binary (egui/eframe), not in core.
-- `keestart/src/protector.rs` — constructs the real per-OS `Protector` backend for the GUI
-  binary (mirrors the `--open` mode's pattern).
-- `keestart/src/main.rs` — entry point: checks for `--open` flag to dispatch to login
-  launcher mode, otherwise runs the egui/eframe GUI. On macOS, also calls
-  `reroute_to_signed_app_if_available()` to auto-exec a signed `.app` bundle if one exists
-  alongside the bare binary.
+## TPM persistent handle architecture (Linux)
+The Linux TPM2+PIN backend uses persistent TPM handles instead of `context_save`/`context_load`
+to survive firmware updates. Each "slot" occupies two consecutive persistent handles:
+- **base+0**: RSA 2048-bit restricted decryption primary key with a KeeStart authPolicy marker
+- **base+1**: PIN-gated sealed KeyedHash object containing the 256-bit master secret
+
+**Handle range**: `0x810A_0001` through `0x810A_0020` (16 slots × 2 handles = 32 total,
+upper OEM persistent range to avoid conflicts with firmware/OS keys in `0x8101_xxxx`).
+
+**authPolicy marker** (32 bytes):
+| Offset | Size | Field |
+|--------|------|-------|
+| 0 | 4 | Magic `"KeSt"` |
+| 4 | 1 | Version (1) |
+| 5 | 1 | Flags (bit 0=provisioned, bit 1=sealed, bit 2=lockout_set) |
+| 6 | 4 | System tag (machine-id[0..8] hex → u32 LE) |
+| 10 | 8 | Provision timestamp (u64 LE, unix epoch seconds) |
+| 18 | 2 | User tag (uid & 0xFFFF, LE u16) |
+| 20 | 12 | Reserved (zeros) |
+
+**Slot status** (`SlotStatus` enum):
+- `Empty` — both handles free
+- `Provisioned` — primary key exists, sealed KeyedHash not yet created
+- `Sealed` — both exist (fully set up)
+- `Orphaned` — KeeStart slot but different OS install (system_tag mismatch)
+- `OtherUser` — KeeStart slot but different user (user_tag mismatch)
+- `OccupiedOther` — handle occupied but not a KeeStart key
+- `LegacyKeeStart` — old KeeStart RSA key from before authPolicy markers (empty authPolicy, restricted decrypt)
+
+**Slot scanning**: `scan_slots()` iterates 16 base handles, reads each primary key's public
+area, checks the authPolicy for the KeeStart marker, and classifies the status. Results are
+cached in the GUI (`App.cached_slots`) to avoid 16 TPM operations per frame.
+
+**active_slot_base**: The base handle of the currently active slot (the one whose sealed blob
+is stored on disk). Read from the sealed blob on the Locked screen (4-byte LE payload), or
+set after successful provision. Displayed in the Slot Manager to identify the active slot
+and warn before deletion.
+
+**Slot Manager UI** (`Screen::SlotManager`):
+- Accessible from Locked screen, Initialize screen, and Unlocked screen
+- Shows a table of all 16 slots: handle (hex), status (color-coded), creation time, OS tag, user tag
+- Actions per slot: Select (empty slots), Override (KeeStart slots, deletes and selects), Delete (KeeStart slots with confirmation)
+- Deleting the active slot triggers `ActiveSlotDestroyed` → full reset-all → Initialize
+- Inline confirmation: "⚠ Really delete slot 0x... (sealed)? This cannot be undone." with [Yes, delete it] [Cancel]
+- Legacy KeeStart slots are detected and shown with "Legacy Keestart" status (yellow)
+- `ReturnScreen::Unlocked` → intentionally redirects to `Screen::Locked` (secrets zeroized on slot manager entry)
 
 ## Switch/Close active DB flow (GUI-only, attended — never part of `keestart --open`)
 ### Switch (reload/activate different entry)
@@ -444,20 +453,29 @@ binary-planting).
 - **First launch → Initialize screen**: probe TPM/SEP capability immediately, before any
   Add-DB UI is shown — refuse cleanly with a clear message if absent (fail fast, no partial
   setup state). If capability is present with no existing store, show the `Screen::Initialize`
-  screen with title, auth section (active backend in orange with hover tooltip "Not yet
-  initialized"), and two numbered steps each with an "Authenticate" button:
-  - ① "Create a TPM-backed key for this device" → calls `protector.provision()`
-  - ② "Seal the master secret with that key" → calls `pwgen` + `protector.wrap()`
-  After step ① a green checkmark appears and step ② becomes clickable. After step ②
-  completes, transitions to the full management screen with the store loaded in memory.
+  screen with title, auth section (red with "Not yet initialized" tooltip), and per-platform
+  init flow:
+  - Linux TPM (single-step): description text + PIN/Confirm fields + "Set up" button →
+    `Screen::Working` for non-blocking TPM provision+seal. PIN validation (non-empty, matches
+    confirm) happens inline via notifications — errors don't dead-end at Fatal.
+  - Windows Hello (two-step): ① "Create key" (calls `protector.provision()` with Hello prompt)
+    → green checkmark → ② "Seal" (calls `pwgen` + `protector.wrap()` with Hello prompt).
+  - macOS SEP: single "Set up" button (SEP handles auth internally, no PIN needed).
+  - All platforms: "Manage TPM Slots" button (Linux only, hidden on other platforms) opens
+    `Screen::SlotManager` from Initialize context. Auto-selects the first free slot.
+- **Locked screen**: auth section (orange "Locked" indicator), PIN field + authenticate
+  button (Linux), authenticates to unlock. Shows DA lockout warnings when ≤3 attempts remain.
+  "Forgot your PIN or hardware changed?" → Reset all + Manage TPM Slots buttons. Reset-all
+  requires double confirmation (inline warning + second button click).
 - **Main screen sections** (separated by horizontal rules):
   - Title + one-line description (with hover tooltip)
   - Auth section showing the active backend (green, with threat-model tooltip) + inactivity
-    timeout countdown and adjustable slider. Yellow if `is_persistent()` is false (session-only).
+    timeout countdown and adjustable slider + Lock button + Manage TPM Slots button
   - KeePassXC path row (display path, Re-detect, Browse buttons)
   - Autostart row (checkbox, live-queried)
-  - Status/error messages
   - Entry list with Add / Modify / Remove / Close / Reload buttons
+  - Inline confirmation dialogs (remove entry, switch DB, reset all)
+  - Notification bar at the bottom (auto-dismiss after 30s, manual dismiss with × button)
 - **Add main DB**: form (title, path, optional keyfile, password). Flow: resolve+validate
   keepassxc absolute path (once) → verify supplied creds actually open the DB → reject if
   the same absolute path is already registered → write/update the entry (auto-marks itself
@@ -469,9 +487,8 @@ binary-planting).
   shown); shows which entry is active and a passive "currently open" marker. **Add /
   Modify / Remove / Close / Reload buttons sit directly next to the list** and act on its
   current selection.
-- **Remove**: sets `confirm_remove_target` → inline orange warning with "Confirm remove" /
-  "Cancel" buttons. If confirmed, deletes the entry and clears `active_entry` if it was
-  active.
+- **Remove**: inline orange warning with "Confirm remove" / "Cancel" buttons. If confirmed,
+  deletes the entry and clears `active_entry` if it was active.
 - **Modify**: inline form (title, paths, keyfile, password). The stored password is NEVER
   displayed: the form's password field starts empty and leaving it empty keeps the current
   password. Credentials verified before saving. Path already registered under a different
@@ -483,8 +500,21 @@ binary-planting).
 - **Reset all**: inline orange warning with "Reset all" / "Cancel" buttons. Removes
   autostart + Protector key + wipes the working dir. After reset, returns to the
   `Screen::Initialize` screen for fresh setup. Nothing created by KeeStart is kept.
+- **Manage TPM Slots** (Linux only): opens `Screen::SlotManager` to view/select/delete
+  TPM persistent handle slots. Accessible from Locked, Initialize, and Main screens.
+  Entering from Main intentionally locks the store (secrets zeroized) — re-authentication
+  is required to return.
 - Autostart toggle (live-queried, no cached state).
 - All interactive elements have hover tooltips explaining their function.
+
+## AuthPromptKind — platform-aware user interaction
+The `Protector` trait exposes `auth_prompt_kind()` returning `AuthPromptKind`:
+- `OsProvided`: Windows Hello biometric/PIN, macOS Touch ID / passcode — OS handles the
+  prompt natively, no PIN field needed in KeeStart's GUI
+- `Pin`: Linux TPM2+PIN — KeeStart's GUI must show a PIN text field and pass the value
+  via `set_pin()` before calling `provision()`, `wrap()`, or `unseal()`
+
+The GUI uses this to conditionally render the PIN input only on Linux.
 
 ## Implementation phases
 Phase 0 – Workspace scaffolding
@@ -513,18 +543,19 @@ Phase 3 – Protector layer (per-OS, one backend each; MANDATORY, no fallback)
     with SecAccessControl (Touch ID·passcode). Supports both persistent
     (DataProtectionKeychain, requires codesigning) and in-memory (session-only) modes.
     `is_persistent()`/`ensure_persistence_known()` for mode detection.
-  - TpmPin (tss-esapi, TPM2 seal + auth-value PIN, DA lockout set explicitly via fixed,
-    non-exponential `maxTries`/`recoveryTime`/`lockoutRecoveryTime` — don't rely on vendor
-    defaults, don't build our own escalating-backoff on top). **NOT YET IMPLEMENTED** —
-    Linux currently uses a `NoProtectorAvailable` stub.
+  - TpmPin — **DONE** (`keestart-core::tpm_pin`): TPM2 seal + auth-value PIN via `tss-esapi`.
+    Uses persistent handles (`0x810A_0001` range) with authPolicy markers for slot
+    identification. Slot scanning, slot management (select/override/delete), legacy KeeStart
+    slot detection, DA lockout status queries. `capability`/`provision`/`wrap`/`unwrap`/
+    `delete`/`scan_slots`/`delete_slot`/`set_preferred_slot`/`lockout_status` all implemented.
   - Capability probe (TPM/SEP) → REFUSE setup if none, checked at GUI first-launch before
     any Add-DB UI. wrap/unwrap. Spike real-hardware TPM DA-lockout behavior — explicitly
     confirm a triggered lockout survives a reboot (the whole security rationale for a short
     PIN depends on this) — plus fTPM lockout-state persistence, and PIN-enroll/reset +
     lockout UX.
 Phase 4 – Autostart integration (per-OS, behind trait)
-  - **DONE**: Windows Run key; Linux .desktop; macOS LaunchAgent (with `--open` flag).
-    register/deregister/status.
+  - **DONE**: Windows Run key (`"<exe>" --open`); macOS LaunchAgent (with `--open` flag);
+    Linux .desktop (`Exec=keestart --open`). register/deregister/status.
 Phase 5 – `keestart --open` login launcher (one-shot, no resident process, no GUI)
   - **DONE** (merged into `keestart` binary as `--open` mode): unwrap sealed blob
     (deterministic key) → open `store.kdbx` in-process → read keepassxc path + the active
@@ -538,11 +569,14 @@ Phase 5 – `keestart --open` login launcher (one-shot, no resident process, no 
     with a log message if the key is session-only (can't be shared across processes).
 Phase 6 – GUI (`keestart`, egui/eframe) — **DONE**
   - Implemented in `keestart::app`/`keestart::protector` (egui 0.35/eframe 0.35, `rfd` for
-    native file pickers). Screens: `Fatal`, `Refused`, `Locked` (unlock with auth prompt),
-    `Initialize` (guided two-step first-run setup with numbered "Authenticate" buttons,
-    orange auth indicator with "not initialized" tooltip), `Main` (full management: title,
-    auth section with green indicator + timeout countdown, KeePassXC path, autostart,
-    inline confirmations for remove/switch/reset, Close/Reload buttons).
+    native file pickers). Screens: `Fatal`, `Refused`, `Locked` (unlock with auth prompt +
+    key mismatch detection + reset all + slot manager entry), `Initialize` (platform-aware
+    single-step/two-step setup with PIN validation + slot manager entry),
+    `Working` (two-frame non-blocking TPM work), `SlotManager` (TPM slot table with
+    select/override/delete + inline confirmations + `ReturnScreen`-aware back navigation),
+    `Main` (full management: title, auth section with green indicator + timeout countdown,
+    KeePassXC path, autostart, inline confirmations for remove/switch/reset, slot manager
+    entry via Lock→Locked redirect, Close/Reload buttons).
     `keepassxc::is_running`/`graceful_terminate`/`request_close` (the switch flow's
     prerequisites) live in `keestart-core::keepassxc`, using `sysinfo` for process discovery
     and native `WM_CLOSE` broadcast (Windows) / `SIGTERM` via `sysinfo::Process::kill_with`
@@ -551,7 +585,7 @@ Phase 6 – GUI (`keestart`, egui/eframe) — **DONE**
     threads or `std::thread::sleep()`. All buttons have hover tooltips. Inactivity timeout
     with countdown and adjustable slider. Reset returns to `Screen::Initialize`.
     Manually verified: launches without crashing against a clean `KEESTART_HOME`, lands on
-    the Initialize screen.
+    the Initialize screen. Zero `cargo clippy` warnings.
 Phase 7 – Packaging & signing
   - **DONE** (macOS): `post_build.rs` handles code-signing with Apple Development
     certificate, provisioning profile creation/embedding, `cargo bundle` for `.app` creation,
@@ -586,10 +620,13 @@ KeePassXC, per-machine and non-roaming) holding multiple main-DB entries with ex
 active entry at a time; single-invocation cold-start login-open; per-OS autostart; ONE
 mandatory hardware-throttled Protector per OS (Windows Hello / macOS Touch ID·passcode /
 Linux TPM2-PIN) keyed by a fixed deterministic identifier, refusing setup when no TPM/SEP;
-NO config file (settings live inside `store.kdbx`); sealed-blob file (no keyring); validated
-absolute keepassxc path stored in the settings record; GUI including the attended
-switch-active-DB flow, Close button, guided initialization, inactivity timeout with
-adjustable countdown; macOS code-signing pipeline (`post_build.rs` + `setup.sh`).
+TPM persistent handles with authPolicy markers and full slot management UI (scan, select,
+override, delete with confirmations, legacy slot detection); NO config file (settings live
+inside `store.kdbx`); sealed-blob file (no keyring); validated absolute keepassxc path
+stored in the settings record; GUI including the attended switch-active-DB flow, Close
+button, guided initialization with platform-aware single-step/two-step flow, non-blocking
+Working screen, inactivity timeout with adjustable countdown; macOS code-signing pipeline
+(`post_build.rs` + `setup.sh`).
 Excluded (v1): simultaneous multiple main DBs open at once; native KeePassXC AutoOpen-group
 cascade (see "Why single-active-DB"); user-chosen store location / multiple stores;
 FIDO2/YubiKey & no-stored-secret modes; no-prompt or software-KDF fallback;
@@ -689,19 +726,23 @@ Concrete pointers gathered during design research — check these first before r
   with Touch ID/passcode gate). Supports both persistent (DataProtectionKeychain) and
   in-memory (session-only) modes.
 - **Linux TPM2**: `tss-esapi` crate; seal via `TPM2_Create` with an auth-value policy (the
-  tool's own PIN). Set the DA-lockout policy explicitly at provision time via
-  `TPM2_DictionaryAttackParameters` — three FIXED parameters, not exponential/escalating:
-  `maxTries` (failed attempts before lockout), `recoveryTime` (wait after lockout before
-  another DA-protected-object attempt), `lockoutRecoveryTime` (wait before another
-  lockout-authority attempt) — same parameters `tpm2-tools`' `tpm2_dictionarylockout`
-  exposes; don't rely on vendor out-of-box defaults, and don't implement a separate rate
-  limiter or our own escalating backoff — the TPM's own fixed counter is authoritative and
-  sufficient. The counter is NV-backed specifically to survive reboot/power-cycle attacks
-  — verify this holds on real hardware in the Phase 3 spike rather than assuming spec
-  compliance. Exceeding `maxTries` only locks out further auth attempts — it does NOT
-  delete/invalidate the sealed object. The lockout hierarchy has its own distinct auth
-  value (`tpm2-tools`' `tpm2_changeauth -c lockout <newauth>`, separate from the sealed
-  object's own auth and from the Owner/Storage hierarchy auth used for object
+  tool's own PIN). Uses persistent handles in the `0x810A_0001` OEM range (upper area to
+  avoid firmware/OS key conflicts). Primary RSA 2048-bit storage keys carry a 32-byte
+  authPolicy digest with `"KeSt"` magic marker for slot identification. `scan_slots()`
+  iterates 16 candidate base handles, reads public areas, and classifies as Empty,
+  Provisioned, Sealed, Orphaned, OtherUser, OccupiedOther, or LegacyKeeStart. Set the
+  DA-lockout policy explicitly at provision time via `TPM2_DictionaryAttackParameters` —
+  three FIXED parameters, not exponential/escalating: `maxTries` (failed attempts before
+  lockout), `recoveryTime` (wait after lockout before another DA-protected-object attempt),
+  `lockoutRecoveryTime` (wait before another lockout-authority attempt) — same parameters
+  `tpm2-tools`' `tpm2_dictionarylockout` exposes; don't rely on vendor out-of-box defaults,
+  and don't implement a separate rate limiter or our own escalating backoff — the TPM's own
+  fixed counter is authoritative and sufficient. The counter is NV-backed specifically to
+  survive reboot/power-cycle attacks — verify this holds on real hardware in the Phase 3
+  spike rather than assuming spec compliance. Exceeding `maxTries` only locks out further
+  auth attempts — it does NOT delete/invalidate the sealed object. The lockout hierarchy has
+  its own distinct auth value (`tpm2-tools`' `tpm2_changeauth -c lockout <newauth>`, separate
+  from the sealed object's own auth and from the Owner/Storage hierarchy auth used for object
   creation/eviction) — set it once at provision time to a random value and discard it
   immediately, so early lockout-reset (`TPM2_DictionaryAttackLockReset`) is impossible for
   anyone, keeping `recoveryTime` as the only path past a lockout.

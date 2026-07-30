@@ -252,7 +252,11 @@ impl Protector for TpmPinProtector {
             return Err(ProtectorError::InvalidBlob);
         }
         let pin = take_pin(&self.pin)?;
-        let base = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+        let base = u32::from_le_bytes(
+            payload[0..4]
+                .try_into()
+                .map_err(|_| ProtectorError::InvalidBlob)?,
+        );
         *self.chosen_base.borrow_mut() = Some(base);
 
         with_ctx(&self.ctx, |ctx| {
@@ -314,16 +318,20 @@ impl Protector for TpmPinProtector {
 
     fn lockout_status(&self) -> Option<LockoutStatus> {
         with_ctx(&self.ctx, |ctx| {
-            let mut status = query_lockout_status(ctx)?;
+            let mut status = query_lockout_status(ctx);
             if lockout_auth_is_set(ctx) {
-                status.lockout_warning = Some(String::from(
-                    "The TPM's DA lockout is managed by another service (e.g. Windows Hello),\n\
-                     not by KeeStart. A complete TPM reset (sudo tpm2_clear -c p) can reclaim control,\n\
-                     but removes all TPM keys from all applications.",
-                ));
+                if let Some(ref mut s) = status {
+                    s.lockout_warning = Some(String::from(
+                        "The TPM's DA lockout is managed by another service (e.g. Windows Hello),\n\
+                         not by KeeStart. A complete TPM reset (sudo tpm2_clear -c p) can reclaim control,\n\
+                         but removes all TPM keys from all applications.",
+                    ));
+                }
             }
-            Some(status)
+            Ok(status)
         })
+        .ok()
+        .flatten()
     }
 
     fn display_name(&self) -> &'static str {
@@ -568,19 +576,6 @@ fn build_marker_policy(timestamp: u64) -> Result<Digest, ProtectorError> {
         .map_err(|e| ProtectorError::Backend(format!("marker policy digest: {e}")))
 }
 
-/// Update marker flags on an existing authPolicy digest and return the new digest.
-#[allow(dead_code)]
-fn update_marker_flags(policy_digest: &Digest, new_flags: u8) -> Result<Digest, ProtectorError> {
-    let mut buf = policy_digest.value().to_vec();
-    if buf.len() != 32 || &buf[0..4] != MARKER_MAGIC {
-        return Err(ProtectorError::Backend(
-            "not a KeeStart authPolicy".to_string(),
-        ));
-    }
-    buf[5] = new_flags;
-    Digest::try_from(buf).map_err(|e| ProtectorError::Backend(format!("update flags digest: {e}")))
-}
-
 /// Decode marker info from a 32-byte authPolicy digest.
 fn decode_marker(policy_bytes: &[u8]) -> Option<MarkerInfo> {
     if policy_bytes.len() != 32 || &policy_bytes[0..4] != MARKER_MAGIC {
@@ -673,9 +668,15 @@ fn is_permission_error(e: &tss_esapi::Error) -> bool {
     msg.contains("permission denied") || msg.contains("eacces")
 }
 
-fn with_ctx<R>(cell: &RefCell<Option<Context>>, f: impl FnOnce(&mut Context) -> R) -> R {
+fn with_ctx<R>(
+    cell: &RefCell<Option<Context>>,
+    f: impl FnOnce(&mut Context) -> Result<R, ProtectorError>,
+) -> Result<R, ProtectorError> {
     let mut opt = cell.borrow_mut();
-    let ctx = opt.get_or_insert_with(|| init_ctx().expect("TPM context init"));
+    let ctx = opt.get_or_insert_with(|| {
+        init_ctx()
+            .unwrap_or_else(|e| panic!("TPM context init failed while already proven capable: {e}"))
+    });
     f(ctx)
 }
 

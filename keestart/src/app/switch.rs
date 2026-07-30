@@ -56,14 +56,6 @@ pub struct SwitchTarget {
     pub password: SecretString,
 }
 
-/// Helper to create a notification.
-fn notify(kind: NotificationKind) -> Notification {
-    Notification {
-        kind,
-        created_at: std::time::Instant::now(),
-    }
-}
-
 /// Poll the KeePassXC close state machine each frame.
 ///
 /// Called from the main render loop. When in `SwitchPhase::Closing`:
