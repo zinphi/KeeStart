@@ -88,8 +88,19 @@ pub fn tick_switch(workdir: &Workdir, main: &mut MainScreen) {
         // Process is gone — take the pending target and spawn it.
         let target = main.switch_target.take();
         main.switch_phase = SwitchPhase::Idle;
+        // Dismiss the "Closing KeePassXC..." notification now that the close
+        // is complete (the Closing notification has no automated cleanup and
+        // would otherwise linger until its 30-second auto-dismiss).
+        main.notifications
+            .retain(|n| !matches!(n.kind, NotificationKind::Closing));
         if let Some(target) = target {
             spawn_target(workdir, main, &target);
+        } else {
+            // Pure close (no switch target) — notify the user that KeePassXC
+            // was closed successfully.
+            main.notifications.push(notify(NotificationKind::Success(
+                "KeePassXC closed".to_string(),
+            )));
         }
         return;
     }
@@ -179,11 +190,120 @@ pub fn close_keepassxc(_workdir: &Workdir, main: &mut MainScreen) {
     }
 }
 
+/// Close KeePassXC and reopen the active database.
+///
+/// Used by the Reload button in the KeePassXC section. Looks up the
+/// active entry, triggers the close→spawn flow.
+pub fn reload_active(_workdir: &Workdir, main: &mut MainScreen) {
+    let Some(state) = &main.unlocked else {
+        return;
+    };
+
+    let Some(active_id) = state.store.active_entry() else {
+        main.notifications.push(notify(NotificationKind::Error(
+            "No active database set".to_string(),
+        )));
+        return;
+    };
+
+    // Resolve KeePassXC path.
+    let kx_path = match &main.keepassxc_path {
+        Some(p) => p.clone(),
+        None => {
+            main.notifications.push(notify(NotificationKind::Error(
+                "KeePassXC path not detected".to_string(),
+            )));
+            return;
+        }
+    };
+
+    // Only proceed if KeePassXC is actually running.
+    let Some(pid) = keepassxc::is_running(&kx_path) else {
+        main.notifications.push(notify(NotificationKind::Error(
+            "KeePassXC is not running".to_string(),
+        )));
+        return;
+    };
+
+    // Look up the active entry for credentials + target info.
+    let entry = state.store.entries().find(|e| e.id == active_id);
+    let Some(entry) = entry else {
+        main.notifications.push(notify(NotificationKind::Error(
+            "Active entry no longer exists".to_string(),
+        )));
+        return;
+    };
+
+    let password = match state.store.entry_password(active_id) {
+        Ok(pw) => pw,
+        Err(e) => {
+            main.notifications
+                .push(notify(NotificationKind::Error(e.to_string())));
+            return;
+        }
+    };
+
+    // Start the close→reopen flow.
+    main.notifications.push(notify(NotificationKind::Closing));
+    let lock_child = std::process::Command::new(&kx_path)
+        .arg("--lock")
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .ok();
+    keepassxc::request_close(pid);
+
+    main.switch_target = Some(SwitchTarget {
+        title: entry.title.clone(),
+        main_db_path: entry.main_db_path.clone(),
+        keyfile_path: entry.keyfile_path.clone(),
+        password,
+    });
+    main.switch_phase = SwitchPhase::Closing {
+        lock_child,
+        pid,
+        deadline: std::time::Instant::now() + Duration::from_secs(8),
+    };
+}
+
+/// Persist a new active entry in the store without opening anything.
+///
+/// Called when the user clicks "Set active" on an entry. Only writes
+/// the store; does NOT touch KeePassXC at all.
+pub fn set_active(workdir: &Workdir, main: &mut MainScreen, target: uuid::Uuid) {
+    use keestart_core::secret::master_secret_to_password;
+
+    let Some(state) = &mut main.unlocked else {
+        return;
+    };
+
+    if state.store.active_entry() == Some(target) {
+        return; // Already active — no-op.
+    }
+
+    state.store.set_active_entry(Some(target));
+    if let Err(e) = workdir.write_store(
+        &state.store,
+        &master_secret_to_password(&state.master_secret),
+    ) {
+        main.notifications
+            .push(notify(NotificationKind::Error(e.to_string())));
+        return;
+    }
+
+    // Look up title for the notification.
+    if let Some(entry) = state.store.entries().find(|e| e.id == target) {
+        main.notifications
+            .push(notify(NotificationKind::Success(format!(
+                "Active entry set to '{}'",
+                entry.title
+            ))));
+    }
+}
+
 /// Execute the switch: update the active entry, close KeePassXC if running,
 /// then spawn the new entry.
 ///
-/// Called when the user clicks "Set active", "Open", or "Reload KeePassXC"
-/// on an entry. Triggers one of two paths:
+/// Called when the user clicks "Open" on an entry. Triggers one of two paths:
 ///
 /// **KeePassXC NOT running** → directly spawns the new entry.
 /// **KeePassXC IS running** → enters `SwitchPhase::Closing` first, then

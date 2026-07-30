@@ -292,6 +292,18 @@ pub fn is_running(keepassxc_path: &Path) -> Option<Pid> {
         .processes()
         .values()
         .find(|process| {
+            // A zombie or dead process is not "running" — it has terminated
+            // and merely hasn't been reaped yet. Without this filter, after
+            // SIGTERM the GUI's passive status indicator would still show
+            // KeePassXC as "currently open" because the zombie is still
+            // visible by process name in /proc/<pid>/comm.
+            use sysinfo::ProcessStatus;
+            if matches!(
+                process.status(),
+                ProcessStatus::Zombie | ProcessStatus::Dead
+            ) {
+                return false;
+            }
             // On Linux, match by process name only — reading /proc/<pid>/exe
             // requires CAP_SYS_PTRACE or ptrace_scope=0 which is rarely available.
             // The name check is reliable (reads /proc/<pid>/comm) and there is
@@ -311,11 +323,25 @@ pub fn is_running(keepassxc_path: &Path) -> Option<Pid> {
 }
 
 /// Check whether a process with the given PID is still alive.
+///
+/// Uses `System::new()` (empty) + targeted refresh rather than
+/// `System::new_all()` (full scan) to avoid a race where a stale snapshot
+/// from the initial full scan makes an already-exited process appear to
+/// still be alive — the targeted refresh only adds the process if it
+/// actually exists at refresh time.
+///
+/// Additionally filters out zombie and dead processes: after SIGTERM a
+/// process may briefly linger as a zombie that `sysinfo` still reports
+/// as present (its `/proc/<pid>/` directory remains readable). A zombie
+/// is not a live process and must not be treated as "still running".
 #[must_use]
 pub fn is_running_by_pid(pid: Pid) -> bool {
-    let mut system = sysinfo::System::new_all();
+    let mut system = sysinfo::System::new();
     system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
-    system.process(pid).is_some()
+    system.process(pid).is_some_and(|p| {
+        use sysinfo::ProcessStatus;
+        !matches!(p.status(), ProcessStatus::Zombie | ProcessStatus::Dead)
+    })
 }
 
 /// Compares two executable paths for identity, tolerating platform-specific
@@ -363,6 +389,10 @@ fn same_executable(a: &Path, b: &Path) -> bool {
 /// Deliberately does NOT escalate to a forceful kill on timeout — a forced
 /// kill risks data loss and is a second, less-safe code path for marginal
 /// benefit (see plan.md's Switch active DB flow: fail closed, not forceful).
+///
+/// Treats zombie/dead processes the same as fully-gone processes: a zombie
+/// is a terminated process that simply hasn't been reaped yet — it is NOT
+/// "still running" and must not keep the caller waiting.
 #[must_use]
 pub fn graceful_terminate(pid: Pid, timeout: std::time::Duration) -> bool {
     // Send the graceful close signal (fire-and-forget).
@@ -373,7 +403,11 @@ pub fn graceful_terminate(pid: Pid, timeout: std::time::Duration) -> bool {
     let mut system = sysinfo::System::new_all();
     loop {
         system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
-        if system.process(pid).is_none() {
+        let status_ok = system.process(pid).is_some_and(|p| {
+            use sysinfo::ProcessStatus;
+            !matches!(p.status(), ProcessStatus::Zombie | ProcessStatus::Dead)
+        });
+        if !status_ok {
             return true;
         }
         if std::time::Instant::now() >= deadline {
@@ -667,8 +701,28 @@ mod tests {
     fn spawn_long_lived_process() -> (std::process::Child, tempfile::TempDir, PathBuf) {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dest = tmp.path().join("keestart_test_sleep");
-        fs::copy("/bin/sleep", &dest).expect("copy sleep");
-        let child = Command::new(&dest).arg("30").spawn().expect("spawn sleep");
+        std::fs::copy("/bin/sleep", &dest).expect("copy sleep");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&dest).expect("metadata").permissions();
+            if perms.mode() & 0o111 == 0 {
+                perms.set_mode(0o755);
+                std::fs::set_permissions(&dest, perms).expect("chmod +x");
+            }
+        }
+        // Retry on ETXTBUSY — the kernel may not have released the copied
+        // inode for exec yet (this is a transient race, not a permanent error).
+        let mut attempts = 0;
+        let child = loop {
+            match Command::new(&dest).arg("30").spawn() {
+                Ok(child) => break child,
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 5 => {
+                    attempts += 1;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("spawn sleep: {e}"),
+            }
+        };
         (
             child,
             tmp,
@@ -727,6 +781,142 @@ mod tests {
         );
 
         let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    // ── is_running_by_pid tests ──────────────────────────────────────
+
+    /// Helper: spawn a short-lived process that exits quickly, then reap it
+    /// to avoid zombies. Returns the PID.
+    fn spawn_quick_exit() -> (std::process::Child, Pid) {
+        #[cfg(unix)]
+        {
+            let child = Command::new("/bin/true")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn true");
+            let pid = Pid::from_u32(child.id());
+            (child, pid)
+        }
+        #[cfg(windows)]
+        {
+            let child = Command::new("cmd")
+                .args(["/c", "exit", "0"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn cmd exit");
+            let pid = Pid::from_u32(child.id());
+            (child, pid)
+        }
+    }
+
+    #[test]
+    fn is_running_by_pid_detects_live_process() {
+        let (mut child, _tmp, _exe_path) = spawn_long_lived_process();
+        let pid = Pid::from_u32(child.id());
+
+        assert!(
+            is_running_by_pid(pid),
+            "a live process must be detected as running"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn is_running_by_pid_returns_false_after_process_has_exited_and_been_reaped() {
+        let (mut child, pid) = spawn_quick_exit();
+        // Wait for the process to fully exit (reap the zombie).
+        child.wait().expect("reap child");
+
+        // Give the OS a tick to clean up /proc/<pid>.
+        std::thread::sleep(Duration::from_millis(50));
+
+        assert!(
+            !is_running_by_pid(pid),
+            "a reaped process must not be detected as running"
+        );
+    }
+
+    #[test]
+    fn is_running_by_pid_returns_false_after_sigkill_and_reap() {
+        let (mut child, _tmp, _exe_path) = spawn_long_lived_process();
+        let pid = Pid::from_u32(child.id());
+        assert!(
+            is_running_by_pid(pid),
+            "process should be running before kill"
+        );
+
+        child.kill().expect("kill");
+        child.wait().expect("reap");
+        std::thread::sleep(Duration::from_millis(50));
+
+        assert!(
+            !is_running_by_pid(pid),
+            "a killed-and-reaped process must not be detected as running"
+        );
+    }
+
+    #[test]
+    fn is_running_by_pid_returns_false_for_nonexistent_pid() {
+        // Use a very high PID that almost certainly doesn't exist.
+        // PIDs on Linux max at 2^22 (~4M), so 0x7FFF_FFFF is safely invalid.
+        let bogus = Pid::from_u32(0x7FFF_FFFF);
+        assert!(
+            !is_running_by_pid(bogus),
+            "a non-existent PID must not be detected as running"
+        );
+    }
+
+    /// On Linux, spawn a child, kill it WITHOUT reaping, and check that
+    /// `is_running_by_pid` returns false even while the process is a zombie
+    /// (i.e. `/proc/<pid>/` still exists but the process is dead).
+    ///
+    /// This is the scenario that causes the real-world bug: KeePassXC (spawned
+    /// by `keestart --open` which detached and exited) gets SIGTERM, exits,
+    /// becomes a zombie handled by PID 1, and KeeStart's GUI polls
+    /// `is_running_by_pid` — which must NOT report a zombie as "still running".
+    #[cfg(unix)]
+    #[test]
+    fn is_running_by_pid_returns_false_for_a_zombie() {
+        use std::process::Command as StdCommand;
+
+        // Spawn a short-lived child that we will NOT reap.
+        let mut child = StdCommand::new("/bin/sleep")
+            .arg("10")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = Pid::from_u32(child.id());
+
+        // Verify the process is alive.
+        assert!(
+            is_running_by_pid(pid),
+            "process must be detected as running before kill"
+        );
+
+        // Kill it WITHOUT reaping — this creates a zombie.
+        child.kill().expect("kill");
+
+        // Give the kernel a moment to deliver SIGKILL and transition to zombie.
+        std::thread::sleep(Duration::from_millis(100));
+
+        // The process is now a zombie (or been reaped by a fast PID 1).
+        // Either way, is_running_by_pid MUST return false — it is no longer
+        // a live process that we care about.
+        assert!(
+            !is_running_by_pid(pid),
+            "a zombie (or already-reaped) process must not be detected as running"
+        );
+
+        // Clean up: reap the zombie to avoid PID 1 doing it later.
         let _ = child.wait();
     }
 }

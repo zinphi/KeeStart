@@ -1,8 +1,8 @@
 # KeeStart Coding Style Checklist
 
 Each entity needs:
-- **Docstring** (/// or //!) explaining WHAT and WHY
-- **Inline comments** (//) on every logical code block explaining HOW
+- **Docstring** (`///` or `//!`) explaining WHAT and WHY
+- **Inline comments** (`//`) on every logical code block explaining HOW
 
 Legend: `[ ]` = not started, `[~]` = partially done (docstring OR inline comments exist, not both), `[x]` = complete (both exist)
 
@@ -17,9 +17,9 @@ Legend: `[ ]` = not started, `[~]` = partially done (docstring OR inline comment
 - [x] Module docstring ✓
 - [x] `pub enum AutostartError` — docstring + each variant ✓
 - [x] `register()` / `deregister()` / `is_registered()` — docstrings ✓
-- [~] Windows `mod platform` — `register()`/`deregister()`/`is_registered()` need inline comments
-- [~] macOS `mod platform` — `plist_path()`, `register()`, `deregister()`, `is_registered()` need inline comments
-- [~] Linux `mod platform` — `desktop_entry_path()`, `register()`, `deregister()`, `is_registered()` need inline comments
+- [x] Windows `mod platform` — inline comments ✓
+- [x] macOS `mod platform` — inline comments ✓
+- [x] Linux `mod platform` — inline comments ✓
 - [x] `mod tests` — skip
 
 ### keestart-core/src/protector.rs
@@ -35,14 +35,14 @@ Legend: `[ ]` = not started, `[~]` = partially done (docstring OR inline comment
 - [x] `mod tests` — skip
 
 ### keestart-core/src/workdir.rs
-- [x] All 17 entities documented ✓ (14 public + 4 tighten_* functions)
+- [x] All entities documented ✓
 
 ### keestart-core/src/kdbx.rs
 - [x] All 22 public entities documented ✓
-- [ ] `Store::get_custom_data_string()` — no docstring (private helper)
-- [ ] `Store::set_custom_data_string()` — no docstring (private helper)
-- [ ] `Store::clear_custom_data()` — no docstring (private helper)
-- [ ] `path_to_string()` — no docstring (private helper)
+- [x] `get_custom_data_string()` — docstring ✓ (private helper)
+- [x] `set_custom_data_string()` — docstring ✓ (private helper)
+- [x] `clear_custom_data()` — docstring ✓ (private helper)
+- [x] `path_to_string()` — trivial one-liner ✓ (private helper)
 
 ### keestart-core/src/keepassxc.rs
 - [x] Module docstring ✓
@@ -51,38 +51,21 @@ Legend: `[ ]` = not started, `[~]` = partially done (docstring OR inline comment
 - [x] `resolve_path_with()` — docstring + inline ✓
 - [x] `known_install_locations()` (3 platforms) — docstrings ✓
 - [x] `validate()` — docstring ✓
-- [x] `spawn()` — exhaustive docstring + inline step comments ✓
+- [x] `spawn()` — exhaustive docstring + inline ✓
 - [x] `lock()` — docstring ✓
-- [x] `lock_with_timeout()` — docstring + inline loop comments ✓
-- [x] `is_running()` — (platform functions, well-scoped)
-- [x] `is_running_by_pid()` — inline comments ✓
-- [x] `same_executable()` — inline comments ✓
-- [x] `graceful_terminate()` — inline comments ✓
+- [x] `lock_with_timeout()` — docstring + inline ✓
+- [x] `is_running()` — docstring + zombie filter inline ✓
+- [x] `is_running_by_pid()` — docstring + inline (zombie filter, System::new rationale) ✓
+- [x] `same_executable()` — inline ✓
+- [x] `graceful_terminate()` — docstring + inline (zombie filter in poll loop) ✓
 - [x] `request_close()` — docstring ✓
 - [x] `request_graceful_close()` — platform docstrings ✓
 
 ### keestart-core/src/mac_secure_enclave.rs
-- [x] Module docstring (extensive) ✓
-- [x] `MacSecureEnclaveProtector` — docstring + fields ✓
-- [x] `MacSecureEnclaveProtector::new()` — docstring ✓
-- [x] `capability()` — inline comments ✓
-- [x] `provision()` — inline comments ✓
-- [x] `wrap()` — inline comments ✓
-- [x] `unwrap()` — inline comments ✓
-- [x] `delete()` — inline comments ✓
-- [x] `get_or_create_cached_key()` — inline comments ✓
-- [x] `create_sep_key()` — docstring ✓
-- [x] `make_key_options()` — (simple builder, self-documenting)
-- [x] `build_access_control()` — inline comments ✓
-- [x] `find_key()` / `delete_key()` — (self-documenting search)
-- [x] `classify_sep_error()` — inline comments ✓
+- [x] All entities documented ✓
 
 ### keestart-core/src/windows_hello.rs
-- [x] Module docstring (detailed design rationale) ✓
-- [x] `WindowsHelloProtector` — docstring ✓
-- [x] All `Protector` trait methods — docstrings + inline ✓
-- [x] `sign_challenge()` / `allow_foreground_steal()` / `derive_cipher()` — docstrings + inline ✓
-- [x] `bytes_to_ibuffer()` / `ibuffer_to_bytes()` / `decode_hex()` / `status_to_result()` / `to_backend_error()` — docstrings ✓
+- [x] All entities documented ✓
 
 ### keestart-core/src/handover.rs
 - [x] All entities documented ✓
@@ -92,23 +75,25 @@ Legend: `[ ]` = not started, `[~]` = partially done (docstring OR inline comment
 ## keestart/src — Binary crate
 
 ### keestart/src/main.rs
-- [x] All 6 entities fully documented ✓
+- [x] Module docstring ✓
+- [x] `main()` — updated to document three modes (`--open`, `--autostart`, GUI) ✓
+- [~] `run_login_open()` — needs inline step comments per logical block
+- [x] `log()` — docstring ✓
+- [x] `load_app_icon()` — docstring ✓
 
 ### keestart/src/protector.rs
 - [x] All entities documented ✓
 
 ### keestart/src/macos_cert.rs
-- [x] All 21 functions + 1 enum documented ✓
+- [x] All entities documented ✓
 
 ### keestart/build.rs
 - [x] Module + `main()` documented ✓
-- [x] `gen_icns()` / `gen_ico()` — docstrings ✓
-- [~] `gen_icns()` — size loop needs inline comments on resize/serialization
-- [~] `gen_ico()` — encode_as_png error path needs inline comment
+- [~] `gen_icns()` — size loop needs inline comments
+- [~] `gen_ico()` — error path needs inline comment
 
 ### keestart/post_build.rs
 - [x] Module + `run()` documented ✓
-- [x] `copy_dir_recursively()` — docstring ✓
 - [~] `copy_dir_recursively()` — no inline comments on recursion
 - [~] `find_team_id()` — no docstring, no inline comments
 
@@ -116,4 +101,87 @@ Legend: `[ ]` = not started, `[~]` = partially done (docstring OR inline comment
 
 ## keestart/src/app — GUI modules (12 files)
 
-All 12 GUI modules are **100% complete** — every entity has both docstrings and inline comments.
+### keestart/src/app/mod.rs
+- [x] Module docstring ✓
+- [x] `App` struct — docstrings on all fields ✓
+- [x] `Screen` / `ReturnScreen` enums — docstrings ✓
+- [x] `App::new(autostart_mode)` — docstring ✓
+- [x] `spawn_and_exit()` — full docstring + inline step comments ✓
+- [x] `eframe::App` impl — inline comments on throttled lockout, Enter key detection ✓
+- [x] `Screen::Locked` handler — inline comments on PIN auth, autostart branch ✓
+
+### keestart/src/app/locked.rs
+- [x] Module docstring ✓
+- [x] `unlock()` — docstring ✓ (N/A for inline — linear step sequence from docstring)
+- [x] `render_key_mismatch()` — docstring + inline on error string matching ✓
+
+### keestart/src/app/initialize.rs
+- [x] Module docstring ✓
+- [x] `render_initialize()` — docstring ✓ (N/A for inline — dispatch-only, delegates to two/single step)
+- [x] `render_two_step_init()` — docstring + inline on each step ✓
+- [x] `render_single_step_init()` — docstring + inline on PIN validation, button actions ✓
+- [x] `provision_and_seal_thread()` — docstring ✓ (N/A for inline — linear command sequence from docstring)
+- [x] `complete_seal_and_store()` — docstring ✓ (N/A for inline — linear command sequence from docstring)
+
+### keestart/src/app/unlocked.rs
+- [x] Module docstring ✓
+- [x] `MainScreen` struct — docstrings on all fields ✓
+- [x] `UnlockedState` — docstrings ✓
+- [x] `MainScreen::first_run()` / `unlocked()` — docstrings ✓
+- [x] `render_main()` — docstring + inline comments (idle tracking, 1s repaint, tick_switch, cached is_running at 1 Hz) ✓
+
+### keestart/src/app/auth_section.rs
+- [x] Module docstring ✓
+- [x] `render_protector_row()` — docstring + inline ✓
+
+### keestart/src/app/keepassxc_section.rs
+- [x] Module docstring ✓
+- [x] `render_keepassxc_section()` — docstring + inline (two-row layout) ✓
+- [x] `persist_keepassxc_path()` — docstring + inline comments ✓
+
+### keestart/src/app/entries_section.rs
+- [x] Module docstring ✓
+- [x] `render_entries()` — docstring + inline on each section (list, buttons, Set active) ✓
+- [x] `keepassxc_running()` — docstring ✓ (N/A for inline — one-liner delegating to MainScreen cache)
+
+### keestart/src/app/autostart_section.rs
+- [x] Module docstring ✓
+- [x] `render_autostart_checkbox()` — docstring + inline on has_active guard, checkbox click vs value-change detection ✓
+
+### keestart/src/app/switch.rs
+- [x] Module docstring ✓
+- [x] `SwitchPhase` / `SwitchTarget` — docstrings + field docs ✓
+- [x] `tick_switch()` — docstring + inline (lock child, process exit, deadline, notification cleanup) ✓
+- [x] `spawn_target()` — docstring + inline ✓
+- [x] `close_keepassxc()` — docstring + inline ✓
+- [x] `reload_active()` — docstring + inline ✓
+- [x] `set_active()` — docstring + inline ✓
+- [x] `begin_switch()` — docstring + inline ✓
+
+### keestart/src/app/forms.rs
+- [x] All entities documented ✓ (not modified in this session)
+
+### keestart/src/app/confirm.rs
+- [x] Module docstring ✓
+- [x] `render_confirm_remove()` — docstring + inline (auto-deregister, auto-activate logic) ✓
+- [x] `render_confirm_switch()` — docstring + inline ✓
+- [x] `render_confirm_reset()` — docstring + inline ✓
+
+### keestart/src/app/common.rs
+- [x] Module docstring + section comments ✓
+- [x] `display_path()` — docstring ✓ (N/A for inline — one-liner)
+- [x] `keestart_open_exe_path()` — docstring ✓ (N/A for inline — one-liner)
+- [x] `remove_file_if_exists()` — docstring ✓ (N/A for inline — single match)
+- [x] `protector_full_label()` — docstring ✓ (N/A — one-liner)
+- [x] `protector_threat_tooltip()` — docstring + inline on lockout branching ✓
+- [x] `protector_tooltip_unlocked()` — docstring ✓ (N/A — delegates)
+- [x] `notify()` — docstring ✓ (N/A — constructor)
+- [x] `render_notifications()` — docstring + inline on expire/dismiss logic ✓
+- [x] `render_title_bar()` — docstring ✓ (N/A — trivial composition)
+- [x] `render_auth_row()` — docstring ✓ (N/A — trivial composition)
+- [x] `render_screen_notifications()` — docstring ✓ (N/A — trivial wrapper)
+- [x] `perform_reset_all()` — docstring + inline on best-effort vs must-succeed ✓
+- [x] `maybe_warn_lockout()` — docstring + inline on guard/remaining attempts ✓
+
+### keestart/src/app/slot_manager.rs
+- [x] All entities documented ✓ (not modified in this session)

@@ -74,6 +74,12 @@ pub struct MainScreen {
     pub timeout_secs: u64,
     /// Cached TPM lockout status, refreshed each frame by `App`.
     pub cached_lockout: Option<keestart_core::protector::LockoutStatus>,
+    /// Cached KeePassXC running status, refreshed at most once per second
+    /// to avoid a full `/proc` scan on every frame.
+    pub cached_keepassxc_running: bool,
+    /// When `cached_keepassxc_running` was last refreshed (used to throttle
+    /// the underlying `/proc` scan to ~1 Hz).
+    last_cache_refresh: std::time::Instant,
 }
 
 impl MainScreen {
@@ -102,6 +108,8 @@ impl MainScreen {
             last_activity: std::time::Instant::now(),
             timeout_secs: 60, // Default: 60-second auto-lock.
             cached_lockout: None,
+            cached_keepassxc_running: false,
+            last_cache_refresh: std::time::Instant::now(),
         }
     }
 
@@ -141,6 +149,8 @@ impl MainScreen {
             last_activity: std::time::Instant::now(),
             timeout_secs,
             cached_lockout: None,
+            cached_keepassxc_running: false,
+            last_cache_refresh: std::time::Instant::now(),
         }
     }
 
@@ -213,12 +223,25 @@ pub fn render_main(
     // Non-blocking: checks if KeePassXC has exited and spawns the target.
     tick_switch(workdir, main);
 
+    // ── Refresh KeePassXC running status (throttled to 1 Hz) ─────────
+    // The /proc scan behind is_running() is expensive — refresh it on
+    // the same ~1s cadence as the auto-lock countdown repaint.
+    let now = std::time::Instant::now();
+    if main.unlocked.is_some() && now.duration_since(main.last_cache_refresh).as_millis() >= 900 {
+        main.last_cache_refresh = now;
+        main.cached_keepassxc_running = main
+            .keepassxc_path
+            .as_deref()
+            .and_then(keepassxc::is_running)
+            .is_some();
+    }
+
     // ── Render all sections in order ─────────────────────────────────
     render_title_bar(ui);
     ui.separator();
     crate::app::auth_section::render_protector_row(ui, protector, workdir, main);
     ui.separator();
-    crate::app::keepassxc_section::render_keepassxc_row(ui, workdir, main);
+    crate::app::keepassxc_section::render_keepassxc_section(ui, workdir, main);
     ui.separator();
     crate::app::entries_section::render_entries(ui, workdir, main);
 

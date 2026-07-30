@@ -93,6 +93,15 @@ pub struct App {
     pin_reveal: bool,
     lockout_warned: bool,
     init_lockout_shown: bool,
+    /// Cached lockout status, refreshed at most once per second
+    /// (lockout_status() talks to the TPM and is expensive per-frame).
+    cached_lockout: Option<keestart_core::protector::LockoutStatus>,
+    /// When `cached_lockout` was last refreshed.
+    last_lockout_refresh: std::time::Instant,
+    /// When `true`, launched with `--autostart`. After successful unlock
+    /// on the Locked screen, spawn KeePassXC and exit instead of showing
+    /// the Main management screen.
+    autostart_mode: bool,
     selected_slot: Option<u32>,
     cached_slots: Option<Vec<keestart_core::protector::SlotInfo>>,
     tpm_work_pending: bool,
@@ -128,8 +137,11 @@ pub enum ReturnScreen {
 }
 
 impl App {
+    /// Create the App.
+    ///
+    /// `autostart_mode` should be `true` when launched with `--autostart`.
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(autostart_mode: bool) -> Self {
         let protector = protector::make_protector();
         let two_step = protector.needs_two_step_init();
 
@@ -149,6 +161,9 @@ impl App {
                     pin_reveal: false,
                     lockout_warned: false,
                     init_lockout_shown: false,
+                    cached_lockout: None,
+                    last_lockout_refresh: std::time::Instant::now(),
+                    autostart_mode,
                     selected_slot: None,
                     cached_slots: None,
                     tpm_work_pending: false,
@@ -199,6 +214,9 @@ impl App {
             pin_reveal: false,
             lockout_warned: false,
             init_lockout_shown: false,
+            cached_lockout: None,
+            last_lockout_refresh: std::time::Instant::now(),
+            autostart_mode,
             selected_slot: None,
             cached_slots: None,
             tpm_work_pending: false,
@@ -211,7 +229,56 @@ impl App {
 
 impl Default for App {
     fn default() -> Self {
-        Self::new()
+        Self::new(false)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Free helper functions
+// ---------------------------------------------------------------------------
+
+/// After successful unlock in autostart mode: spawn KeePassXC and exit.
+///
+/// Extracts the active entry from the just-unlocked store, spawns
+/// keepassxc with the entry's credentials, and calls `process::exit(0)`.
+/// This is a free function (not a method on App) to avoid borrow-checker
+/// conflicts with the closures in the UI code.
+fn spawn_and_exit(main: &MainScreen) {
+    let Some(state) = &main.unlocked else {
+        std::process::exit(1);
+    };
+
+    let Some(active_id) = state.store.active_entry() else {
+        std::process::exit(1);
+    };
+
+    let entry = state.store.entries().find(|e| e.id == active_id);
+    let Some(entry) = entry else {
+        std::process::exit(1);
+    };
+
+    let password = match state.store.entry_password(active_id) {
+        Ok(pw) => pw,
+        Err(_) => {
+            std::process::exit(1);
+        }
+    };
+
+    let kx_path = match &main.keepassxc_path {
+        Some(p) => p.clone(),
+        None => {
+            std::process::exit(1);
+        }
+    };
+
+    match keestart_core::keepassxc::spawn(
+        &kx_path,
+        &entry.main_db_path,
+        entry.keyfile_path.as_deref(),
+        &password,
+    ) {
+        Ok(_) => std::process::exit(0),
+        Err(_) => std::process::exit(1),
     }
 }
 
@@ -273,13 +340,27 @@ impl eframe::App for App {
             return;
         }
 
+        // ── Throttle lockout status to ~1 Hz ─────────────────────────
+        // lockout_status() talks to the TPM which is expensive per frame.
+        let now = std::time::Instant::now();
+        if now.duration_since(self.last_lockout_refresh).as_millis() >= 900 {
+            self.last_lockout_refresh = now;
+            self.cached_lockout = self.protector.lockout_status();
+        }
+
         let protector_ref = self.protector.as_ref();
         let workdir_ref = self.workdir.as_ref();
+        let lockout_ref = &self.cached_lockout;
 
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let mut next_screen: Option<Screen> = None;
                 let mut notify_items: Vec<Notification> = Vec::new();
+                let enter_pressed = ui.input(|i| {
+                    i.events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }))
+                });
 
                 match &mut self.screen {
                     Screen::Fatal(message) => {
@@ -318,20 +399,30 @@ impl eframe::App for App {
                         render_title_bar(ui);
                         ui.separator();
 
+                        // Is PIN auth (shows text field)?
+                        let is_pin = protector_ref.auth_prompt_kind()
+                            == keestart_core::protector::AuthPromptKind::Pin;
+
                         // Auth row.
                         ui.horizontal(|ui| {
                             ui.label("Auth:");
-                            let locked_tooltip = {
-                                let lockout = protector_ref.lockout_status();
-                                protector_threat_tooltip(protector_ref, lockout)
-                            };
+                            let locked_tooltip = protector_threat_tooltip(
+                                protector_ref,
+                                lockout_ref.clone(),
+                            );
                             let resp = ui.colored_label(COLOR_AUTH_LOCKED, protector_full_label(protector_ref));
                             resp.on_hover_text(format!("Locked. Authenticate to unlock.\n{}", locked_tooltip));
-                            if protector_ref.auth_prompt_kind() == keestart_core::protector::AuthPromptKind::Pin {
+                            if is_pin {
                                 let pw_flag = !self.pin_reveal;
                                 ui.add_space(4.0);
                                 ui.label("PIN:");
-                                ui.add(egui::TextEdit::singleline(&mut self.pin_buf).password(pw_flag).desired_width(80.0));
+                                let pin_edit = egui::TextEdit::singleline(&mut self.pin_buf)
+                                    .password(pw_flag)
+                                    .desired_width(80.0);
+                                let pin_resp = ui.add(pin_edit);
+                                if pin_resp.lost_focus() && enter_pressed {
+                                    pin_resp.request_focus();
+                                }
                                 if ui.button("\u{1F441}").on_hover_text("Toggle PIN visibility").clicked() {
                                     self.pin_reveal = !self.pin_reveal;
                                 }
@@ -340,12 +431,18 @@ impl eframe::App for App {
                             if ui.button("Authenticate")
                                 .on_hover_text("Unlock the private store (Touch ID / Windows Hello / TPM PIN).")
                                 .clicked()
+                                || (is_pin && enter_pressed && !self.pin_buf.trim().is_empty())
                             {
                                 protector_ref.set_pin(secrecy::SecretString::from(self.pin_buf.clone()));
                                 match locked::unlock(protector_ref, workdir) {
                                     Ok(main) => {
                                         self.pin_buf.clear();
                                         self.pin_reveal = false;
+                                        if self.autostart_mode {
+                                            // Autostart: spawn KeePassXC and exit immediately.
+                                            spawn_and_exit(&main);
+                                            // unreachable — spawn_and_exit calls process::exit
+                                        }
                                         next_screen = Some(Screen::Main(main));
                                     }
                                     Err(e) => {

@@ -12,23 +12,33 @@ use crate::app::unlocked::MainScreen;
 pub fn render_autostart_checkbox(ui: &mut egui::Ui, main: &mut MainScreen) {
     ui.label("Auto-open on login:");
 
+    // Determine whether an active entry is configured. Autostart is
+    // meaningless (and will fail silently at login) without one.
+    let has_active = main
+        .unlocked
+        .as_ref()
+        .and_then(|s| s.store.active_entry())
+        .is_some();
+
     // We need the path to our own binary for autostart registration.
-    // If we can't find it (unlikely), show an error label instead.
     match std::env::current_exe().ok() {
         Some(exe) => {
             // Read current autostart state LIVE from the OS — never cached.
             let mut registered = autostart::is_registered().unwrap_or(false);
-            let previous = registered;
 
-            // The checkbox toggles autostart. No text next to it — the label
-            // "Auto-open on login:" already explains the purpose.
-            ui.checkbox(&mut registered, "").on_hover_text(
-                "When checked, keestart auto-opens the active KeePassXC database at login.",
-            );
+            // Build the checkbox (disabled when no active entry exists).
+            let checkbox = ui
+                .add_enabled(has_active, egui::Checkbox::new(&mut registered, ""))
+                .on_hover_text(
+                    if has_active {
+                        "When checked, keestart auto-opens the active KeePassXC database at login."
+                    } else {
+                        "No active database set \u{2014} use \"Set active\" in the databases section first."
+                    },
+                );
 
-            // Only write to the OS autostart mechanism if the state actually changed.
-            // This avoids unnecessary I/O on every frame.
-            if registered != previous {
+            // Only act if the checkbox was actually clicked (value changed).
+            if checkbox.clicked() {
                 let result = if registered {
                     autostart::register(&exe)
                 } else {
@@ -36,7 +46,6 @@ pub fn render_autostart_checkbox(ui: &mut egui::Ui, main: &mut MainScreen) {
                 };
                 match result {
                     Ok(()) => {
-                        // Build the appropriate success message.
                         let msg = if registered {
                             "Autostart enabled"
                         } else {
@@ -48,7 +57,6 @@ pub fn render_autostart_checkbox(ui: &mut egui::Ui, main: &mut MainScreen) {
                         });
                     }
                     Err(e) => {
-                        // Surface registration failures as red notifications.
                         main.notifications.push(Notification {
                             kind: NotificationKind::Error(format!(
                                 "could not update autostart: {e}"
@@ -60,8 +68,6 @@ pub fn render_autostart_checkbox(ui: &mut egui::Ui, main: &mut MainScreen) {
             }
         }
         None => {
-            // The binary path is unavailable — this is an unrecoverable state
-            // for autostart management.
             ui.colored_label(
                 COLOR_ERROR,
                 "keestart binary not found \u{2014} cannot manage autostart",

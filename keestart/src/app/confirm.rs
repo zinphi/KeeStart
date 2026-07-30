@@ -69,6 +69,50 @@ pub fn render_confirm_remove(ui: &mut egui::Ui, workdir: &Workdir, main: &mut Ma
                         .push(notify(NotificationKind::Success(format!(
                             "Removed '{title}'"
                         ))));
+
+                    // If no entries remain, autostart is meaningless —
+                    // deregister it to avoid a silent failure at login.
+                    let state = main.unlocked.as_mut().unwrap();
+                    if state.store.entries().count() == 0 {
+                        if let Err(e) = keestart_core::autostart::deregister() {
+                            main.notifications
+                                .push(notify(NotificationKind::Error(format!(
+                                    "Could not deregister autostart: {e}"
+                                ))));
+                        } else {
+                            main.notifications.push(notify(NotificationKind::Success(
+                                "Autostart disabled (no more databases)".to_string(),
+                            )));
+                        }
+                    } else if state.store.active_entry().is_none() {
+                        // The removed entry was the active one, and there are
+                        // other entries left — auto-activate the first one.
+                        // The invariant is: an active entry always exists as
+                        // long as there is at least one entry.
+                        let first_id = state.store.entries().next().map(|e| e.id);
+                        if let Some(id) = first_id {
+                            state.store.set_active_entry(Some(id));
+                            let title = state
+                                .store
+                                .entries()
+                                .find(|e| e.id == id)
+                                .map(|e| e.title.clone())
+                                .unwrap_or_default();
+                            if let Err(e) = workdir.write_store(
+                                &state.store,
+                                &master_secret_to_password(&state.master_secret),
+                            ) {
+                                main.notifications
+                                    .push(notify(NotificationKind::Error(format!(
+                                        "Failed to persist new active entry: {e}"
+                                    ))));
+                            } else {
+                                main.notifications.push(notify(NotificationKind::Success(
+                                    format!("Active entry set to '{title}'"),
+                                )));
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
                     main.notifications.push(notify(NotificationKind::Error(e)));

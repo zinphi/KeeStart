@@ -29,23 +29,22 @@ mod macos_cert;
 
 /// Application entry point.
 ///
-/// Dispatches between two modes based on CLI arguments:
-/// - `--open` flag → `run_login_open()` (login launcher, exits after spawning)
-/// - No `--open` flag → `eframe::run_native()` (GUI)
+/// Dispatches between three modes based on CLI arguments:
+/// - `--open` flag → `run_login_open()` (headless, macOS/Windows only)
+/// - `--autostart` flag → full GUI, exits after PIN → spawn KeePassXC (Linux)
+/// - No flag → `eframe::run_native()` (GUI, normal management mode)
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
-    // ── Dispatch: --open mode vs GUI mode ────────────────────────────
+    // ── Dispatch: --open mode (headless, macOS/Windows) ──────────────
     if args.iter().any(|a| a == "--open") {
-        // --open mode: one-shot login launcher (non-interactive).
-        // Runs at login via autostart — unwraps sealed secret, opens
-        // private store, spawns KeePassXC, exits.
-        // On macOS, ensure_ready() verifies code signing certs BEFORE
-        // the login flow (SEP key requires valid signature).
         protector::ensure_ready(&args);
         run_login_open();
         std::process::exit(0);
     }
+
+    // ── Autostart mode: GUI with auto-spawn on unlock (Linux) ────────
+    let autostart_mode = args.iter().any(|a| a == "--autostart");
 
     // ── GUI mode ─────────────────────────────────────────────────────
     // Platform-specific prerequisite checks run BEFORE the GUI.
@@ -67,7 +66,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "KeeStart",
         native_options,
-        Box::new(|_cc| Ok(Box::new(app::App::new()))),
+        Box::new(move |_cc| Ok(Box::new(app::App::new(autostart_mode)))),
     )
 }
 

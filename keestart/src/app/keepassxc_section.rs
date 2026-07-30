@@ -1,4 +1,4 @@
-//! KeePassXC path row: display path, Re-detect, Browse buttons.
+//! KeePassXC section: path row + Open / Close / Reload buttons.
 
 use eframe::egui;
 
@@ -9,18 +9,14 @@ use keestart_core::workdir::Workdir;
 use crate::app::common::*;
 use crate::app::unlocked::MainScreen;
 
-/// Render the KeePassXC path row with auto-detection and autostart checkbox.
+/// Render the KeePassXC path row, autostart checkbox, and Open/Close/Reload
+/// action buttons.
 ///
-/// Shows "KeePassXC:" followed by a status label:
-/// - Green **"Found"** (with path as tooltip on hover) — path is known
-/// - Red **"Missing"** — no path configured yet
-///
-/// Two buttons to set the path:
-/// - **Re-detect** — scans PATH and known install locations
-/// - **Browse...** — open a file picker, then validate the selected binary
-///
-/// The autostart checkbox is rendered inline at the end of this row.
-pub fn render_keepassxc_row(ui: &mut egui::Ui, workdir: &Workdir, main: &mut MainScreen) {
+/// Layout:
+/// 1. **KeePassXC path row**: "Found"/"Missing" label + Re-detect + Browse + Autostart
+/// 2. **Action buttons row**: Open / Close / Reload (context-sensitive)
+pub fn render_keepassxc_section(ui: &mut egui::Ui, workdir: &Workdir, main: &mut MainScreen) {
+    // ── Row 1: path detection + autostart ────────────────────────────
     ui.horizontal(|ui| {
         ui.label("KeePassXC:");
 
@@ -28,7 +24,6 @@ pub fn render_keepassxc_row(ui: &mut egui::Ui, workdir: &Workdir, main: &mut Mai
         match &main.keepassxc_path {
             Some(path) => {
                 let resp = ui.colored_label(COLOR_SUCCESS, "Found");
-                // Show the full path on hover so the user can verify it.
                 resp.on_hover_text(display_path(path));
             }
             None => {
@@ -36,17 +31,16 @@ pub fn render_keepassxc_row(ui: &mut egui::Ui, workdir: &Workdir, main: &mut Mai
             }
         }
 
-        // ── Re-detect: scan system PATH and known install locations ──
+        // Re-detect: scan system PATH and known install locations.
         let detect = ui
             .button("Re-detect")
             .on_hover_text("Search for KeePassXC on PATH and known install locations.");
         if detect.clicked() {
-            // `resolve_path(None)` scans PATH + platform-specific directories.
             main.keepassxc_path = keepassxc::resolve_path(None).ok();
             persist_keepassxc_path(workdir, main);
         }
 
-        // ── Browse: manual file picker with validation ───────────────
+        // Browse: manual file picker with validation.
         let browse = ui
             .button("Browse...")
             .on_hover_text("Manually locate the KeePassXC executable.");
@@ -55,15 +49,12 @@ pub fn render_keepassxc_row(ui: &mut egui::Ui, workdir: &Workdir, main: &mut Mai
                 .set_title("Locate the KeePassXC executable")
                 .pick_file()
             {
-                // `resolve_path(Some(&picked))` validates the picked binary
-                // (checks it exists and is named "keepassxc" or similar).
                 match keepassxc::resolve_path(Some(&picked)) {
                     Ok(validated) => {
                         main.keepassxc_path = Some(validated);
                         persist_keepassxc_path(workdir, main);
                     }
                     Err(e) => {
-                        // Show a red notification if the picked file isn't valid.
                         main.notifications.push(Notification {
                             kind: NotificationKind::Error(format!("Invalid KeePassXC path: {e}")),
                             created_at: std::time::Instant::now(),
@@ -73,17 +64,71 @@ pub fn render_keepassxc_row(ui: &mut egui::Ui, workdir: &Workdir, main: &mut Mai
             }
         }
 
-        // ── Autostart checkbox — rendered inline at the end ──────────
+        // Autostart checkbox — rendered inline at the end.
         crate::app::autostart_section::render_autostart_checkbox(ui, main);
+    });
+
+    ui.separator();
+
+    // ── Row 2: KPXC actions ─────────────────────────────────────────
+    let currently_open = main.cached_keepassxc_running;
+    let active_id = main
+        .unlocked
+        .as_ref()
+        .and_then(|state| state.store.active_entry());
+    let has_active = active_id.is_some();
+    let has_path = main.keepassxc_path.is_some();
+    let closing = !matches!(main.switch_phase, crate::app::switch::SwitchPhase::Idle);
+
+    ui.horizontal(|ui| {
+        ui.label("KPXC actions:");
+
+        // ── Open button (only when KeePassXC is NOT running) ────────
+        if !currently_open {
+            let open_btn = ui
+                .add_enabled(
+                    has_active && has_path && !closing,
+                    egui::Button::new("Open"),
+                )
+                .on_hover_text("Open the active database in KeePassXC.");
+            if open_btn.clicked() {
+                if let Some(id) = active_id {
+                    crate::app::switch::begin_switch(workdir, main, id);
+                }
+            }
+        }
+
+        // ── Close button (only when KeePassXC IS running) ───────────
+        if currently_open && !closing {
+            let close_btn = ui
+                .button("Close")
+                .on_hover_text("Close the running KeePassXC instance without reopening.");
+            if close_btn.clicked() {
+                crate::app::switch::close_keepassxc(workdir, main);
+            }
+        }
+
+        // ── Restart button (only when KeePassXC IS running) ─────────
+        if currently_open && !closing {
+            let restart_btn = ui
+                .add_enabled(has_active, egui::Button::new("Restart"))
+                .on_hover_text(
+                    "Close KeePassXC and reopen the active database. \
+                     Useful after the database was unlocked with a different method.",
+                );
+            if restart_btn.clicked() {
+                crate::app::switch::reload_active(workdir, main);
+            }
+        }
     });
 }
 
 /// Persist the resolved KeePassXC path into the store's settings record.
 ///
-/// The path is stored in the KDBX custom data so it survives across locks
-/// and restarts. Called whenever the user runs Re-detect or Browse.
+/// Called after Re-detect or Browse successfully resolves a path. Writes
+/// the new path into the store's custom data and persists the store to disk.
 fn persist_keepassxc_path(workdir: &Workdir, main: &mut MainScreen) {
-    // Guard: if we don't have a path, there's nothing to persist.
+    // Guard: no path to persist — notify and bail.
     let Some(path) = main.keepassxc_path.clone() else {
         main.notifications.push(Notification {
             kind: NotificationKind::Error("KeePassXC not found".to_string()),
@@ -92,15 +137,15 @@ fn persist_keepassxc_path(workdir: &Workdir, main: &mut MainScreen) {
         return;
     };
 
-    // Guard: if the store isn't unlocked, we can't write to it.
+    // Guard: store not unlocked — can't write, silently return.
     let Some(state) = &mut main.unlocked else {
         return;
     };
 
-    // Update the in-memory store's KeePassXC path setting.
+    // Update the in-memory store with the new path.
     state.store.set_keepassxc_path(&path);
 
-    // Write the updated store to disk (re-encrypting with the master secret).
+    // Re-encrypt and write the store to disk with the updated settings.
     match workdir.write_store(
         &state.store,
         &master_secret_to_password(&state.master_secret),
