@@ -215,8 +215,47 @@ impl Default for App {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Helper methods on App (called when no conflicting borrows exist)
+// ---------------------------------------------------------------------------
+
+impl App {
+    /// Execute pending TPM provisioning after the Working screen was painted.
+    fn execute_tpm_work(&mut self) {
+        let workdir = self.workdir.as_ref().expect("workdir exists");
+        let pin = self.pin_buf.trim().to_string();
+        let selected_slot = self.selected_slot;
+        let result = initialize::provision_and_seal_thread(
+            self.protector.as_ref(),
+            workdir,
+            &pin,
+            selected_slot,
+        );
+        match result {
+            Ok(main) => {
+                self.pin_buf.clear();
+                self.pin_confirm_buf.clear();
+                self.pin_reveal = false;
+                self.init_phase = 1;
+                if let Some(slot) = selected_slot {
+                    self.active_slot_base = Some(slot);
+                }
+                self.screen = Screen::Main(Box::new(main));
+            }
+            Err(e) => {
+                self.screen = Screen::Fatal(e);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// eframe::App implementation
+// ---------------------------------------------------------------------------
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Handle asynchronous certificate renewal.
         if self.pending_renew {
             self.pending_renew = false;
             if let Err(e) = protector::renew_certificate() {
@@ -226,33 +265,10 @@ impl eframe::App for App {
             return;
         }
 
+        // Execute TPM work after Working screen (two-frame pattern).
         if self.tpm_work_pending {
             self.tpm_work_pending = false;
-            let workdir = self.workdir.as_ref().expect("workdir exists");
-            let pin = self.pin_buf.trim().to_string();
-            let selected_slot = self.selected_slot;
-            let result = initialize::provision_and_seal_thread(
-                self.protector.as_ref(),
-                workdir,
-                &pin,
-                selected_slot,
-            );
-            match result {
-                Ok(main) => {
-                    self.pin_buf.clear();
-                    self.pin_confirm_buf.clear();
-                    self.pin_reveal = false;
-                    self.init_phase = 1;
-                    // Set active slot base so the TPM Manager recognizes it.
-                    if let Some(slot) = selected_slot {
-                        self.active_slot_base = Some(slot);
-                    }
-                    self.screen = Screen::Main(Box::new(main));
-                }
-                Err(e) => {
-                    self.screen = Screen::Fatal(e);
-                }
-            }
+            self.execute_tpm_work();
             ui.ctx().request_repaint();
             return;
         }
@@ -266,12 +282,23 @@ impl eframe::App for App {
                 let mut notify_items: Vec<Notification> = Vec::new();
 
                 match &mut self.screen {
-                    Screen::Fatal(message) => { render_title_bar(ui); ui.colored_label(COLOR_ERROR, format!("Fatal error: {message}")); }
-                    Screen::Refused(message) => { render_title_bar(ui); ui.colored_label(COLOR_ERROR, "No usable hardware-backed authentication was found."); ui.label(message.as_str()); }
+                    Screen::Fatal(message) => {
+                        render_title_bar(ui);
+                        ui.colored_label(COLOR_ERROR, format!("Fatal error: {message}"));
+                    }
+                    Screen::Refused(message) => {
+                        render_title_bar(ui);
+                        ui.colored_label(COLOR_ERROR, "No usable hardware-backed authentication was found.");
+                        ui.label(message.as_str());
+                    }
                     Screen::Working(message) => {
-                        render_title_bar(ui); ui.separator(); ui.colored_label(COLOR_INFO, message);
-                        ui.separator(); ui.label("The window may appear frozen — this is expected. Please wait…");
-                        self.tpm_work_pending = true; ui.ctx().request_repaint();
+                        render_title_bar(ui);
+                        ui.separator();
+                        ui.colored_label(COLOR_INFO, message);
+                        ui.separator();
+                        ui.label("The window may appear frozen — this is expected. Please wait…");
+                        self.tpm_work_pending = true;
+                        ui.ctx().request_repaint();
                     }
                     Screen::Locked { error, signing_note } => {
                         let workdir = workdir_ref.expect("workdir resolved when Locked");
@@ -287,24 +314,40 @@ impl eframe::App for App {
                                 }
                             }
                         }
+
                         render_title_bar(ui);
                         ui.separator();
+
+                        // Auth row.
                         ui.horizontal(|ui| {
                             ui.label("Auth:");
-                            let locked_tooltip = { let lockout = protector_ref.lockout_status(); protector_threat_tooltip(protector_ref, lockout) };
+                            let locked_tooltip = {
+                                let lockout = protector_ref.lockout_status();
+                                protector_threat_tooltip(protector_ref, lockout)
+                            };
                             let resp = ui.colored_label(COLOR_AUTH_LOCKED, protector_full_label(protector_ref));
                             resp.on_hover_text(format!("Locked. Authenticate to unlock.\n{}", locked_tooltip));
                             if protector_ref.auth_prompt_kind() == keestart_core::protector::AuthPromptKind::Pin {
                                 let pw_flag = !self.pin_reveal;
-                                ui.add_space(4.0); ui.label("PIN:");
+                                ui.add_space(4.0);
+                                ui.label("PIN:");
                                 ui.add(egui::TextEdit::singleline(&mut self.pin_buf).password(pw_flag).desired_width(80.0));
-                                if ui.button("\u{1F441}").on_hover_text("Toggle PIN visibility").clicked() { self.pin_reveal = !self.pin_reveal; }
+                                if ui.button("\u{1F441}").on_hover_text("Toggle PIN visibility").clicked() {
+                                    self.pin_reveal = !self.pin_reveal;
+                                }
                             }
                             ui.add_space(8.0);
-                            if ui.button("Authenticate").on_hover_text("Unlock the private store (Touch ID / Windows Hello / TPM PIN).").clicked() {
+                            if ui.button("Authenticate")
+                                .on_hover_text("Unlock the private store (Touch ID / Windows Hello / TPM PIN).")
+                                .clicked()
+                            {
                                 protector_ref.set_pin(secrecy::SecretString::from(self.pin_buf.clone()));
                                 match locked::unlock(protector_ref, workdir) {
-                                    Ok(main) => { self.pin_buf.clear(); self.pin_reveal = false; next_screen = Some(Screen::Main(main)); }
+                                    Ok(main) => {
+                                        self.pin_buf.clear();
+                                        self.pin_reveal = false;
+                                        next_screen = Some(Screen::Main(main));
+                                    }
                                     Err(e) => {
                                         notify_items.push(notify(NotificationKind::Error(format!("Unlock failed:\n{e}"))));
                                         maybe_warn_lockout(protector_ref, &mut notify_items, &mut self.lockout_warned);
@@ -315,20 +358,29 @@ impl eframe::App for App {
                             }
                             render_integrity_status(ui, &mut self.notifications, &mut self.pending_renew);
                         });
-                        if locked::render_key_mismatch(ui, protector_ref, workdir, error, &mut self.notifications) { next_screen = Some(Screen::Initialize); }
-                        if let Some(note) = signing_note.take() { notify_items.push(notify(NotificationKind::Success(note))); }
 
-                        // Reset + TPM Manager
+                        if locked::render_key_mismatch(ui, protector_ref, workdir, error, &mut self.notifications) {
+                            next_screen = Some(Screen::Initialize);
+                        }
+                        if let Some(note) = signing_note.take() {
+                            notify_items.push(notify(NotificationKind::Success(note)));
+                        }
+
+                        // Reset + TPM Manager section.
                         ui.separator();
                         ui.colored_label(COLOR_WARNING, "Forgot your PIN or hardware changed?");
                         ui.horizontal(|ui| {
-                            if ui.button("Reset all").on_hover_text("WARNING: This deletes KeeStart's private store and hardware key. Your KeePassXC databases are NOT affected.").clicked() {
+                            if ui.button("Reset all").on_hover_text(
+                                    "WARNING: This deletes KeeStart's private store and hardware key. Your KeePassXC databases are NOT affected.",
+                                ).clicked() {
                                 self.confirm_reset = true;
                             }
-                            if protector_ref.slot_management_capable() && ui.button("Manage TPM Slots").on_hover_text("View and manage TPM persistent handle slots.").clicked() {
+                            if protector_ref.slot_management_capable()
+                                && ui.button("Manage TPM Slots").on_hover_text("View and manage TPM persistent handle slots.").clicked() {
                                 next_screen = Some(Screen::SlotManager { return_to: ReturnScreen::Locked });
                             }
                         });
+
                         if self.confirm_reset {
                             ui.colored_label(COLOR_WARNING, "This deletes ALL secrets KeeStart stores locally on this device:");
                             ui.label("\u{2022} the private store with all registered main-database credentials");
@@ -340,13 +392,19 @@ impl eframe::App for App {
                                     self.confirm_reset = false;
                                     match perform_reset_all(protector_ref, workdir) {
                                         Ok(()) => {
-                                            notify_items.push(notify(NotificationKind::Success("Store reset. Set up again.".to_string())));
+                                            notify_items.push(notify(NotificationKind::Success(
+                                                "Store reset. Set up again.".to_string(),
+                                            )));
                                             next_screen = Some(Screen::Initialize);
                                         }
-                                        Err(e) => { notify_items.push(notify(NotificationKind::Error(e))); }
+                                        Err(e) => {
+                                            notify_items.push(notify(NotificationKind::Error(e)));
+                                        }
                                     }
                                 }
-                                if ui.button("Cancel").clicked() { self.confirm_reset = false; }
+                                if ui.button("Cancel").clicked() {
+                                    self.confirm_reset = false;
+                                }
                             });
                         }
 
@@ -357,47 +415,71 @@ impl eframe::App for App {
                     }
                     Screen::Initialize => {
                         let workdir = workdir_ref.expect("workdir resolved when Initialize");
-                        render_title_bar(ui); ui.separator();
+                        render_title_bar(ui);
+                        ui.separator();
                         render_auth_row(ui, protector_ref, COLOR_AUTH_UNINIT, "Not yet initialized. Use the steps below to set it up.");
                         ui.separator();
+
                         if !self.init_lockout_shown {
                             self.init_lockout_shown = true;
                             if let Some(warning) = protector_ref.lockout_status().and_then(|s| s.lockout_warning) {
                                 self.notifications.push(notify(NotificationKind::Error(warning)));
                             }
                         }
+
                         if protector_ref.slot_management_capable() && self.selected_slot.is_none() {
                             if let Ok(slots) = protector_ref.scan_slots() {
-                                self.selected_slot = slots.iter().find(|s| s.status == keestart_core::protector::SlotStatus::Empty).map(|s| s.base_handle);
+                                self.selected_slot = slots
+                                    .iter()
+                                    .find(|s| s.status == keestart_core::protector::SlotStatus::Empty)
+                                    .map(|s| s.base_handle);
                             }
                         }
-                        let t = initialize::render_initialize(ui, protector_ref, workdir, self.two_step_init, &mut self.init_phase, &mut self.pin_buf, &mut self.pin_confirm_buf, &mut self.pin_reveal, &mut self.selected_slot, &mut self.notifications);
-                        if let Some(next) = t { next_screen = Some(next); }
+
+                        let t = initialize::render_initialize(
+                            ui, protector_ref, workdir, self.two_step_init,
+                            &mut self.init_phase, &mut self.pin_buf, &mut self.pin_confirm_buf,
+                            &mut self.pin_reveal, &mut self.selected_slot, &mut self.notifications,
+                        );
+                        if let Some(next) = t {
+                            next_screen = Some(next);
+                        }
                         render_screen_notifications(ui, &mut self.notifications);
                     }
                     Screen::SlotManager { return_to } => {
                         let show_select = matches!(return_to, ReturnScreen::Initialize);
                         let ret = return_to.clone();
-                        render_title_bar(ui); ui.separator();
-                        if self.cached_slots.is_none() { self.cached_slots = protector_ref.scan_slots().ok(); }
-                        let action = slot_manager::render_slot_manager_cached(ui, protector_ref, self.cached_slots.as_ref(), &mut self.selected_slot, show_select, &mut self.pending_delete_slot, &mut self.notifications, self.active_slot_base);
+                        render_title_bar(ui);
+                        ui.separator();
+
+                        if self.cached_slots.is_none() {
+                            self.cached_slots = protector_ref.scan_slots().ok();
+                        }
+
+                        let action = slot_manager::render_slot_manager_cached(
+                            ui, protector_ref, self.cached_slots.as_ref(),
+                            &mut self.selected_slot, show_select,
+                            &mut self.pending_delete_slot, &mut self.notifications,
+                            self.active_slot_base,
+                        );
                         match action {
                             Some(slot_manager::SlotManagerAction::SlotDeleted(_)) => {
-                                // Invalidate cache to force re-scan next frame.
                                 self.cached_slots = None;
                             }
                             Some(slot_manager::SlotManagerAction::ActiveSlotDestroyed) => {
-                                // Full reset + transition to Initialize.
                                 let workdir = workdir_ref.expect("workdir resolved");
                                 match perform_reset_all(protector_ref, workdir) {
                                     Ok(()) => {
                                         self.active_slot_base = None;
                                         self.cached_slots = None;
                                         self.notifications.push(notify(NotificationKind::Success(
-                                            "Active slot deleted — full reset performed. Set up again.".to_string())));
+                                            "Active slot deleted — full reset performed. Set up again.".to_string(),
+                                        )));
                                         next_screen = Some(Screen::Initialize);
                                     }
-                                    Err(e) => { self.notifications.push(notify(NotificationKind::Error(e))); }
+                                    Err(e) => {
+                                        self.notifications.push(notify(NotificationKind::Error(e)));
+                                    }
                                 }
                             }
                             Some(slot_manager::SlotManagerAction::Back) => {
@@ -421,17 +503,23 @@ impl eframe::App for App {
                             // Locked on return — see ReturnScreen::Locked doc comment.
                             next_screen = Some(Screen::SlotManager { return_to: ReturnScreen::Locked });
                         } else if locked {
-                            self.pin_buf.clear(); self.lockout_warned = false;
+                            self.pin_buf.clear();
+                            self.lockout_warned = false;
                             next_screen = Some(Screen::Locked { error: None, signing_note: None });
-                        } else if !workdir.store_path().is_file() { next_screen = Some(Screen::Initialize); }
+                        } else if !workdir.store_path().is_file() {
+                            next_screen = Some(Screen::Initialize);
+                        }
                     }
                 }
 
                 self.notifications.append(&mut notify_items);
                 if let Some(next) = next_screen {
                     if matches!(&next, Screen::Initialize) {
-                        self.init_phase = 0; self.pin_buf.clear(); self.pin_confirm_buf.clear();
-                        self.pin_reveal = false; self.init_lockout_shown = false;
+                        self.init_phase = 0;
+                        self.pin_buf.clear();
+                        self.pin_confirm_buf.clear();
+                        self.pin_reveal = false;
+                        self.init_lockout_shown = false;
                     }
                     self.screen = next;
                 }
