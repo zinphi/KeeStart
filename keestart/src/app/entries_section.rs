@@ -119,10 +119,18 @@ pub fn render_entries(ui: &mut egui::Ui, workdir: &Workdir, main: &mut MainScree
             }
         }
 
-        // ── Set active button — persist without opening ─────────────
+        // ── Set active button — disabled when already active ───────
+        let is_already_active = selected_entry.is_some_and(|e| Some(e.id) == active_id);
         let set_active_btn = ui
-            .add_enabled(has_selection, egui::Button::new("Set active"))
-            .on_hover_text("Make the selected entry the active one for auto-open at login.");
+            .add_enabled(
+                has_selection && !is_already_active,
+                egui::Button::new("Set active"),
+            )
+            .on_hover_text(if is_already_active {
+                "This entry is already the active one."
+            } else {
+                "Make the selected entry the active one for auto-open at login."
+            });
         if set_active_btn.clicked() {
             if let Some(id) = main.selected {
                 crate::app::switch::set_active(workdir, main, id);

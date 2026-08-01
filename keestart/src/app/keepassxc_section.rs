@@ -45,10 +45,18 @@ pub fn render_keepassxc_section(ui: &mut egui::Ui, workdir: &Workdir, main: &mut
             .button("Browse...")
             .on_hover_text("Manually locate the KeePassXC executable.");
         if browse.clicked() {
-            if let Some(picked) = rfd::FileDialog::new()
-                .set_title("Locate the KeePassXC executable")
-                .pick_file()
-            {
+            if let Some(picked) = {
+                let dlg = rfd::FileDialog::new().set_title("Locate the KeePassXC executable");
+                let dlg = set_dialog_directory(
+                    dlg,
+                    &main
+                        .keepassxc_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                );
+                dlg.pick_file()
+            } {
                 match keepassxc::resolve_path(Some(&picked)) {
                     Ok(validated) => {
                         main.keepassxc_path = Some(validated);
@@ -70,7 +78,7 @@ pub fn render_keepassxc_section(ui: &mut egui::Ui, workdir: &Workdir, main: &mut
 
     ui.separator();
 
-    // ── Row 2: KPXC actions ─────────────────────────────────────────
+    // ── Row 2: KeePassXC actions ─────────────────────────────────────
     let currently_open = main.cached_keepassxc_running;
     let active_id = main
         .unlocked
@@ -81,7 +89,7 @@ pub fn render_keepassxc_section(ui: &mut egui::Ui, workdir: &Workdir, main: &mut
     let closing = !matches!(main.switch_phase, crate::app::switch::SwitchPhase::Idle);
 
     ui.horizontal(|ui| {
-        ui.label("KPXC actions:");
+        ui.label("KeePassXC actions:");
 
         // ── Open button (only when KeePassXC is NOT running) ────────
         if !currently_open {

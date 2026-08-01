@@ -108,6 +108,8 @@ pub struct App {
     confirm_reset: bool,
     pending_delete_slot: Option<u32>,
     active_slot_base: Option<u32>,
+    /// Whether to auto-focus the PIN field on the Locked screen on the next frame.
+    pin_focus_requested: bool,
 }
 
 pub enum Screen {
@@ -170,6 +172,7 @@ impl App {
                     confirm_reset: false,
                     pending_delete_slot: None,
                     active_slot_base: None,
+                    pin_focus_requested: false,
                 }
             }
         };
@@ -201,6 +204,10 @@ impl App {
                 }
             }
         };
+        // On first launch, request focus on the PIN field immediately —
+        // no screen transition will happen to trigger this otherwise.
+        let pin_focus_requested = matches!(screen, Screen::Locked { .. } | Screen::Initialize);
+
         Self {
             workdir: Some(workdir),
             protector,
@@ -223,6 +230,7 @@ impl App {
             confirm_reset: false,
             pending_delete_slot: None,
             active_slot_base: None,
+            pin_focus_requested,
         }
     }
 }
@@ -340,12 +348,39 @@ impl eframe::App for App {
             return;
         }
 
+        // ── Auto-focus PIN fields when entering Locked or Initialize ──
+        // This flag is set when the screen transitions to Locked or
+        // Initialize, and cleared after requesting focus on the first
+        // frame. Using a stable egui Id ensures the focus persists
+        // across frames.
+        if self.pin_focus_requested {
+            self.pin_focus_requested = false;
+            match &self.screen {
+                Screen::Locked { .. } => {
+                    ui.memory_mut(|mem| mem.request_focus(egui::Id::new("locked_pin")));
+                }
+                Screen::Initialize => {
+                    ui.memory_mut(|mem| mem.request_focus(egui::Id::new("init_pin")));
+                }
+                _ => {}
+            }
+        }
+
         // ── Throttle lockout status to ~1 Hz ─────────────────────────
         // lockout_status() talks to the TPM which is expensive per frame.
-        let now = std::time::Instant::now();
-        if now.duration_since(self.last_lockout_refresh).as_millis() >= 900 {
-            self.last_lockout_refresh = now;
-            self.cached_lockout = self.protector.lockout_status();
+        // Only refresh on screens that actually use lockout info — on
+        // Fatal/Refused/Working screens the TPM may not even be accessible
+        // and calling lockout_status() would panic.
+        let needs_lockout = matches!(
+            self.screen,
+            Screen::Locked { .. } | Screen::Initialize | Screen::Main(_)
+        );
+        if needs_lockout {
+            let now = std::time::Instant::now();
+            if now.duration_since(self.last_lockout_refresh).as_millis() >= 900 {
+                self.last_lockout_refresh = now;
+                self.cached_lockout = self.protector.lockout_status();
+            }
         }
 
         let protector_ref = self.protector.as_ref();
@@ -418,7 +453,8 @@ impl eframe::App for App {
                                 ui.label("PIN:");
                                 let pin_edit = egui::TextEdit::singleline(&mut self.pin_buf)
                                     .password(pw_flag)
-                                    .desired_width(80.0);
+                                    .desired_width(80.0)
+                                    .id(egui::Id::new("locked_pin"));
                                 let pin_resp = ui.add(pin_edit);
                                 if pin_resp.lost_focus() && enter_pressed {
                                     pin_resp.request_focus();
@@ -537,6 +573,7 @@ impl eframe::App for App {
                             ui, protector_ref, workdir, self.two_step_init,
                             &mut self.init_phase, &mut self.pin_buf, &mut self.pin_confirm_buf,
                             &mut self.pin_reveal, &mut self.selected_slot, &mut self.notifications,
+                            enter_pressed,
                         );
                         if let Some(next) = t {
                             next_screen = Some(next);
@@ -617,6 +654,9 @@ impl eframe::App for App {
                         self.pin_confirm_buf.clear();
                         self.pin_reveal = false;
                         self.init_lockout_shown = false;
+                        self.pin_focus_requested = true;
+                    } else if matches!(&next, Screen::Locked { .. }) {
+                        self.pin_focus_requested = true;
                     }
                     self.screen = next;
                 }

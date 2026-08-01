@@ -138,7 +138,7 @@ fn spawn_target(_workdir: &Workdir, main: &mut MainScreen, target: &SwitchTarget
         Ok(_) => {
             main.notifications
                 .push(notify(NotificationKind::Success(format!(
-                    "Switched to '{}'",
+                    "Opening KeePassXC with '{}'",
                     target.title
                 ))));
         }
@@ -397,7 +397,7 @@ pub fn begin_switch(workdir: &Workdir, main: &mut MainScreen, target: uuid::Uuid
             Ok(_) => {
                 main.notifications
                     .push(notify(NotificationKind::Success(format!(
-                        "Switched to '{}'",
+                        "Opening KeePassXC with '{}'",
                         entry.title
                     ))));
             }

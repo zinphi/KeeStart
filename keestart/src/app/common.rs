@@ -29,6 +29,43 @@ pub const COLOR_AUTH_UNLOCKED: egui::Color32 = COLOR_SUCCESS;
 const NOTIFICATION_DISMISS_SECS: u64 = 30;
 
 // ---------------------------------------------------------------------------
+// File-picker helpers
+// ---------------------------------------------------------------------------
+
+/// Set the file dialog's starting directory and optionally pre-select a file
+/// based on a potentially-existing path.
+///
+/// If `path_str` is non-empty and its parent directory exists, the dialog
+/// opens there with the filename pre-filled (for file-pickers). Otherwise,
+/// the OS default (last used location) is used.
+///
+/// On Linux (portal/GTK backends), `set_directory()` alone may be ignored
+/// in favor of a cached last-used folder — combining it with `set_file_name()`
+/// reliably anchors the dialog at the intended file's directory.
+pub fn set_dialog_directory(dialog: rfd::FileDialog, path_str: &str) -> rfd::FileDialog {
+    if path_str.is_empty() {
+        return dialog;
+    }
+    let path = std::path::Path::new(path_str);
+    if path.is_dir() {
+        dialog.set_directory(path)
+    } else {
+        let parent = path.parent();
+        let name = path.file_name();
+        let dialog = if let Some(parent) = parent.filter(|p| p.is_dir()) {
+            dialog.set_directory(parent)
+        } else {
+            dialog
+        };
+        if let Some(name) = name {
+            dialog.set_file_name(name.to_string_lossy().as_ref())
+        } else {
+            dialog
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Path display helpers
 // ---------------------------------------------------------------------------
 

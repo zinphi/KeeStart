@@ -150,10 +150,9 @@ pub fn render_add_form(
                 .on_hover_text("Pick a .kdbx file.")
                 .clicked()
             {
-                if let Some(picked) = rfd::FileDialog::new()
-                    .add_filter("KeePass database", &["kdbx"])
-                    .pick_file()
-                {
+                let dlg = rfd::FileDialog::new().add_filter("KeePass database", &["kdbx"]);
+                let dlg = set_dialog_directory(dlg, &form.main_db_path);
+                if let Some(picked) = dlg.pick_file() {
                     form.main_db_path = picked.display().to_string();
                 }
             }
@@ -166,7 +165,9 @@ pub fn render_add_form(
                 .text_edit_singleline(&mut form.keyfile_path)
                 .on_hover_text("Absolute path to a keyfile, if the database uses one.");
             if ui.button("Browse...").clicked() {
-                if let Some(picked) = rfd::FileDialog::new().pick_file() {
+                let dlg = rfd::FileDialog::new();
+                let dlg = set_dialog_directory(dlg, &form.keyfile_path);
+                if let Some(picked) = dlg.pick_file() {
                     form.keyfile_path = picked.display().to_string();
                 }
             }
@@ -202,7 +203,14 @@ pub fn render_add_form(
                 .on_hover_text("Verify credentials and add this entry to the store.");
             if add_btn.clicked() {
                 if let Some(kx_path) = keepassxc_path.clone() {
-                    match submit_add_form(protector, workdir, &kx_path, unlocked, form) {
+                    match submit_add_form(
+                        protector,
+                        workdir,
+                        &kx_path,
+                        unlocked,
+                        form,
+                        notifications,
+                    ) {
                         Ok(new_id) => {
                             notifications.push(notify(NotificationKind::Success(
                                 "Main database added".to_string(),
@@ -237,6 +245,7 @@ fn submit_add_form(
     keepassxc_path: &Path,
     unlocked: &mut Option<UnlockedState>,
     form: &AddForm,
+    notifications: &mut Vec<Notification>,
 ) -> Result<Uuid, String> {
     // ── Validate + trim fields ──────────────────────────────────────
     let title = form.title.trim();
@@ -258,8 +267,12 @@ fn submit_add_form(
     kdbx::verify_main_db_credentials(&main_db_path, keyfile_path.as_deref(), &password)
         .map_err(|e| format!("could not open the main database with these credentials: {e}"))?;
 
+    // Track whether this is the first entry being added (for autostart
+    // auto-enable below). Must be computed before the Option is moved.
+    let first_entry = unlocked.is_none();
+
     // ── If this is the first entry, create the protector + store ────
-    if unlocked.is_none() {
+    if first_entry {
         workdir.ensure_created().map_err(|e| e.to_string())?;
         // Generate a fresh 256-bit master secret from the OS CSPRNG.
         let master_secret = pwgen::generate_master_secret().map_err(|e| e.to_string())?;
@@ -293,9 +306,20 @@ fn submit_add_form(
         )
         .map_err(|e| e.to_string())?;
 
-    // ── Best-effort: enable autostart on first entry ───────────────
-    if let Some(exe) = keestart_open_exe_path() {
-        let _ = autostart::register(&exe);
+    // ── Auto-enable autostart on first entry ──────────────────────
+    // Only register when this IS the first entry (unlocked was None
+    // above and we just created the protector + store). Subsequent
+    // additions are idempotent — autostart is already registered.
+    if first_entry {
+        if let Some(exe) = keestart_open_exe_path() {
+            if let Err(e) = autostart::register(&exe) {
+                // Non-fatal: the entry is already persisted. The user
+                // can manually enable autostart via the checkbox.
+                notifications.push(notify(NotificationKind::Error(format!(
+                    "Entry added, but autostart could not be enabled: {e}"
+                ))));
+            }
+        }
     }
     Ok(new_id)
 }
@@ -333,10 +357,9 @@ pub fn render_modify_form(
             ui.label("Main database path:");
             ui.text_edit_singleline(&mut form.main_db_path);
             if ui.button("Browse...").clicked() {
-                if let Some(picked) = rfd::FileDialog::new()
-                    .add_filter("KeePass database", &["kdbx"])
-                    .pick_file()
-                {
+                let dlg = rfd::FileDialog::new().add_filter("KeePass database", &["kdbx"]);
+                let dlg = set_dialog_directory(dlg, &form.main_db_path);
+                if let Some(picked) = dlg.pick_file() {
                     form.main_db_path = picked.display().to_string();
                 }
             }
@@ -347,7 +370,9 @@ pub fn render_modify_form(
             ui.label("Keyfile (optional):");
             ui.text_edit_singleline(&mut form.keyfile_path);
             if ui.button("Browse...").clicked() {
-                if let Some(picked) = rfd::FileDialog::new().pick_file() {
+                let dlg = rfd::FileDialog::new();
+                let dlg = set_dialog_directory(dlg, &form.keyfile_path);
+                if let Some(picked) = dlg.pick_file() {
                     form.keyfile_path = picked.display().to_string();
                 }
             }

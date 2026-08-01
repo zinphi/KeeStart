@@ -33,6 +33,7 @@ pub fn render_initialize(
     pin_reveal: &mut bool,
     selected_slot: &mut Option<u32>,
     notifications: &mut Vec<Notification>,
+    enter_pressed: bool,
 ) -> Option<super::Screen> {
     if two_step {
         render_two_step_init(
@@ -56,6 +57,7 @@ pub fn render_initialize(
             pin_reveal,
             selected_slot,
             notifications,
+            enter_pressed,
         )
     }
 }
@@ -151,6 +153,7 @@ fn render_single_step_init(
     pin_reveal: &mut bool,
     selected_slot: &mut Option<u32>,
     notifications: &mut Vec<Notification>,
+    enter_pressed: bool,
 ) -> Option<super::Screen> {
     let mut transition: Option<super::Screen> = None;
 
@@ -173,7 +176,8 @@ fn render_single_step_init(
             ui.add(
                 egui::TextEdit::singleline(pin_buf)
                     .password(pw_flag)
-                    .desired_width(100.0),
+                    .desired_width(100.0)
+                    .id(egui::Id::new("init_pin")),
             );
             ui.label("Confirm:");
             ui.add(
@@ -191,11 +195,16 @@ fn render_single_step_init(
 
             ui.add_space(16.0);
 
-            if ui
+            // On Enter key press (while both PIN fields have content),
+            // trigger the same setup flow as clicking the button.
+            let setup_clicked = ui
                 .button("Set up")
                 .on_hover_text(protector.step1_tooltip())
-                .clicked()
-            {
+                .clicked();
+            let setup_enter = enter_pressed
+                && !pin_buf.trim().is_empty()
+                && !pin_confirm_buf.trim().is_empty();
+            if setup_clicked || setup_enter {
                 let pin = pin_buf.trim();
                 let confirm = pin_confirm_buf.trim();
                 if pin.is_empty() {
