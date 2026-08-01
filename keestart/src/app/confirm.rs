@@ -80,6 +80,7 @@ pub fn render_confirm_remove(ui: &mut egui::Ui, workdir: &Workdir, main: &mut Ma
                                     "Could not deregister autostart: {e}"
                                 ))));
                         } else {
+                            main.cached_autostart = false;
                             main.notifications.push(notify(NotificationKind::Success(
                                 "Autostart disabled (no more databases)".to_string(),
                             )));

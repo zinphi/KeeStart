@@ -176,19 +176,6 @@ pub fn cert_remaining_secs() -> Option<u64> {
     }
 }
 
-/// Get the remaining seconds for the certificate only.
-#[must_use]
-pub fn cert_remaining_secs_only() -> Option<u64> {
-    #[cfg(target_os = "macos")]
-    {
-        crate::macos_cert::cert_remaining_secs_only()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        None
-    }
-}
-
 /// Get the remaining seconds for the provisioning profile only.
 #[must_use]
 pub fn profile_remaining_secs_only() -> Option<u64> {

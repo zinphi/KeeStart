@@ -23,8 +23,11 @@ pub fn render_autostart_checkbox(ui: &mut egui::Ui, main: &mut MainScreen) {
     // We need the path to our own binary for autostart registration.
     match std::env::current_exe().ok() {
         Some(exe) => {
-            // Read current autostart state LIVE from the OS — never cached.
-            let mut registered = autostart::is_registered().unwrap_or(false);
+            // Autostart state is cached on MainScreen and updated only on
+            // app-initiated register/deregister — never polled per frame
+            // (the OS state can only change through this app's own actions;
+            // reset-all is performed via a fresh MainScreen construction).
+            let mut registered = main.cached_autostart;
 
             // Build the checkbox (disabled when no active entry exists).
             let checkbox = ui
@@ -46,6 +49,8 @@ pub fn render_autostart_checkbox(ui: &mut egui::Ui, main: &mut MainScreen) {
                 };
                 match result {
                     Ok(()) => {
+                        // Keep the cache in sync with the actual OS state.
+                        main.cached_autostart = registered;
                         let msg = if registered {
                             "Autostart enabled"
                         } else {

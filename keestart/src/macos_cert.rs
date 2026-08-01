@@ -93,15 +93,6 @@ pub fn cert_remaining_secs() -> Option<u64> {
     }
 }
 
-/// Get the certificate remaining validity in seconds.
-pub fn cert_remaining_secs_only() -> Option<u64> {
-    let now = SystemTime::now();
-    find_identity_name()
-        .and_then(|id| cert_expiry(&id))
-        .and_then(|expiry| expiry.duration_since(now).ok())
-        .map(|d| d.as_secs())
-}
-
 /// Get the provisioning profile remaining validity in seconds.
 pub fn profile_remaining_secs_only() -> Option<u64> {
     let now = SystemTime::now();

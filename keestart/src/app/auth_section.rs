@@ -29,9 +29,10 @@ pub fn render_protector_row(
         COLOR_AUTH_LOCKED
     };
 
-    let lockout = main.lockout_status();
+    // Lockout info is intentionally NOT shown on the Main screen — the store
+    // is already unlocked and querying the TPM every frame is unnecessary.
     let tooltip = if is_unlocked {
-        protector_tooltip_unlocked(protector, lockout)
+        protector_tooltip_unlocked(protector, None)
     } else {
         "Locked. Authenticate to unlock the private store.".to_string()
     };

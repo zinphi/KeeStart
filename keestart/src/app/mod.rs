@@ -37,8 +37,20 @@ fn render_integrity_status(
     ui: &mut egui::Ui,
     notifications: &mut Vec<Notification>,
     pending_renew: &mut bool,
+    cached_cert_secs: &mut Option<u64>,
+    cached_profile_secs: &mut Option<u64>,
+    last_cert_refresh: &mut std::time::Instant,
 ) {
-    if let Some(validity) = crate::protector::cert_remaining_secs() {
+    // Refresh the underlying macOS certificate/profile queries at most once
+    // per minute — each query spawns `security`/`openssl` subprocesses.
+    // On non-macOS both functions return `None` and this whole section no-ops.
+    let now = std::time::Instant::now();
+    if now.duration_since(*last_cert_refresh).as_secs() >= 60 {
+        *last_cert_refresh = now;
+        *cached_cert_secs = crate::protector::cert_remaining_secs();
+        *cached_profile_secs = crate::protector::profile_remaining_secs_only();
+    }
+    if let Some(validity) = *cached_cert_secs {
         let time_text = {
             let days = validity / 86400;
             let hours = (validity % 86400) / 3600;
@@ -56,10 +68,8 @@ fn render_integrity_status(
             COLOR_WARNING
         };
         let tooltip = {
-            let cert = crate::protector::cert_remaining_secs_only()
-                .map(format_seconds)
-                .unwrap_or("N/A".into());
-            let profile = crate::protector::profile_remaining_secs_only()
+            let cert = cached_cert_secs.map(format_seconds).unwrap_or("N/A".into());
+            let profile = cached_profile_secs
                 .map(format_seconds)
                 .unwrap_or("N/A".into());
             format!("Certificate: {cert}\nProfile: {profile}")
@@ -93,11 +103,22 @@ pub struct App {
     pin_reveal: bool,
     lockout_warned: bool,
     init_lockout_shown: bool,
-    /// Cached lockout status, refreshed at most once per second
-    /// (lockout_status() talks to the TPM and is expensive per-frame).
+    /// Cached TPM lockout status, updated only when it can change: on entry
+    /// to the Locked screen and after a failed auth attempt (event-driven,
+    /// never polled per frame).
     cached_lockout: Option<keestart_core::protector::LockoutStatus>,
-    /// When `cached_lockout` was last refreshed.
-    last_lockout_refresh: std::time::Instant,
+    /// Cached macOS code-signing certificate validity (seconds remaining),
+    /// refreshed at most once per minute. `None` on non-macOS.
+    cached_cert_secs: Option<u64>,
+    /// Cached macOS provisioning-profile validity (seconds remaining),
+    /// refreshed alongside `cached_cert_secs`.
+    cached_profile_secs: Option<u64>,
+    /// When the code-signing validity cache was last refreshed.
+    last_cert_refresh: std::time::Instant,
+    /// Whether the Initialze screen's one-shot TPM slot scan has run.
+    /// Guards against re-scanning (16 TPM ops) every frame when no free
+    /// slot exists or the scan fails.
+    slots_scanned: bool,
     /// When `true`, launched with `--autostart`. After successful unlock
     /// on the Locked screen, spawn KeePassXC and exit instead of showing
     /// the Main management screen.
@@ -164,7 +185,11 @@ impl App {
                     lockout_warned: false,
                     init_lockout_shown: false,
                     cached_lockout: None,
-                    last_lockout_refresh: std::time::Instant::now(),
+                    cached_cert_secs: None,
+                    cached_profile_secs: None,
+                    last_cert_refresh: std::time::Instant::now()
+                        - std::time::Duration::from_secs(61),
+                    slots_scanned: false,
                     autostart_mode,
                     selected_slot: None,
                     cached_slots: None,
@@ -208,6 +233,14 @@ impl App {
         // no screen transition will happen to trigger this otherwise.
         let pin_focus_requested = matches!(screen, Screen::Locked { .. } | Screen::Initialize);
 
+        // Query the TPM lockout state once when starting on the Locked screen
+        // (event-driven — it only changes via this app's own auth attempts).
+        let initial_lockout = if matches!(screen, Screen::Locked { .. }) {
+            protector.lockout_status()
+        } else {
+            None
+        };
+
         Self {
             workdir: Some(workdir),
             protector,
@@ -221,8 +254,11 @@ impl App {
             pin_reveal: false,
             lockout_warned: false,
             init_lockout_shown: false,
-            cached_lockout: None,
-            last_lockout_refresh: std::time::Instant::now(),
+            cached_lockout: initial_lockout,
+            cached_cert_secs: None,
+            cached_profile_secs: None,
+            last_cert_refresh: std::time::Instant::now() - std::time::Duration::from_secs(61),
+            slots_scanned: false,
             autostart_mode,
             selected_slot: None,
             cached_slots: None,
@@ -366,26 +402,12 @@ impl eframe::App for App {
             }
         }
 
-        // ── Throttle lockout status to ~1 Hz ─────────────────────────
-        // lockout_status() talks to the TPM which is expensive per frame.
-        // Only refresh on screens that actually use lockout info — on
-        // Fatal/Refused/Working screens the TPM may not even be accessible
-        // and calling lockout_status() would panic.
-        let needs_lockout = matches!(
-            self.screen,
-            Screen::Locked { .. } | Screen::Initialize | Screen::Main(_)
-        );
-        if needs_lockout {
-            let now = std::time::Instant::now();
-            if now.duration_since(self.last_lockout_refresh).as_millis() >= 900 {
-                self.last_lockout_refresh = now;
-                self.cached_lockout = self.protector.lockout_status();
-            }
-        }
-
         let protector_ref = self.protector.as_ref();
         let workdir_ref = self.workdir.as_ref();
-        let lockout_ref = &self.cached_lockout;
+        // Clone the cached lockout so the render closure can both read it
+        // (for the tooltip) and mutate `self.cached_lockout` (on auth failure)
+        // without a conflicting borrow.
+        let lockout = self.cached_lockout.clone();
 
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -443,7 +465,7 @@ impl eframe::App for App {
                             ui.label("Auth:");
                             let locked_tooltip = protector_threat_tooltip(
                                 protector_ref,
-                                lockout_ref.clone(),
+                                lockout.clone(),
                             );
                             let resp = ui.colored_label(COLOR_AUTH_LOCKED, protector_full_label(protector_ref));
                             resp.on_hover_text(format!("Locked. Authenticate to unlock.\n{}", locked_tooltip));
@@ -483,13 +505,27 @@ impl eframe::App for App {
                                     }
                                     Err(e) => {
                                         notify_items.push(notify(NotificationKind::Error(format!("Unlock failed:\n{e}"))));
-                                        maybe_warn_lockout(protector_ref, &mut notify_items, &mut self.lockout_warned);
+                                        // A failed auth attempt can change the DA lockout
+                                        // counter — refresh once and warn (event-driven).
+                                        self.cached_lockout = self.protector.lockout_status();
+                                        maybe_warn_lockout(
+                                            self.cached_lockout.as_ref(),
+                                            &mut notify_items,
+                                            &mut self.lockout_warned,
+                                        );
                                         *error = Some(e);
                                     }
                                 }
                                 *signing_note = None;
                             }
-                            render_integrity_status(ui, &mut self.notifications, &mut self.pending_renew);
+                            render_integrity_status(
+                                ui,
+                                &mut self.notifications,
+                                &mut self.pending_renew,
+                                &mut self.cached_cert_secs,
+                                &mut self.cached_profile_secs,
+                                &mut self.last_cert_refresh,
+                            );
                         });
 
                         if locked::render_key_mismatch(ui, protector_ref, workdir, error, &mut self.notifications) {
@@ -541,9 +577,6 @@ impl eframe::App for App {
                             });
                         }
 
-                        if error.is_none() {
-                            maybe_warn_lockout(protector_ref, &mut self.notifications, &mut self.lockout_warned);
-                        }
                         render_screen_notifications(ui, &mut self.notifications);
                     }
                     Screen::Initialize => {
@@ -560,12 +593,17 @@ impl eframe::App for App {
                             }
                         }
 
-                        if protector_ref.slot_management_capable() && self.selected_slot.is_none() {
-                            if let Ok(slots) = protector_ref.scan_slots() {
-                                self.selected_slot = slots
-                                    .iter()
-                                    .find(|s| s.status == keestart_core::protector::SlotStatus::Empty)
-                                    .map(|s| s.base_handle);
+                        // Scan the TPM slot table at most once per Initialize
+                        // entry — 16 blocking TPM operations, never per frame.
+                        if !self.slots_scanned && protector_ref.slot_management_capable() {
+                            self.slots_scanned = true;
+                            if self.selected_slot.is_none() {
+                                if let Ok(slots) = protector_ref.scan_slots() {
+                                    self.selected_slot = slots
+                                        .iter()
+                                        .find(|s| s.status == keestart_core::protector::SlotStatus::Empty)
+                                        .map(|s| s.base_handle);
+                                }
                             }
                         }
 
@@ -629,7 +667,9 @@ impl eframe::App for App {
                     }
                     Screen::Main(main) => {
                         let workdir = workdir_ref.expect("workdir resolved when Main");
-                        main.cached_lockout = protector_ref.lockout_status();
+                        // No TPM interactions on the Main screen — the store is
+                        // already unlocked and lockout state only matters at
+                        // unlock time (event-driven on the Locked screen).
                         let locked = unlocked::render_main(ui, protector_ref, workdir, main);
                         if main.open_slot_manager {
                             main.open_slot_manager = false;
@@ -640,7 +680,7 @@ impl eframe::App for App {
                             self.pin_buf.clear();
                             self.lockout_warned = false;
                             next_screen = Some(Screen::Locked { error: None, signing_note: None });
-                        } else if !workdir.store_path().is_file() {
+                        } else if main.store_missing {
                             next_screen = Some(Screen::Initialize);
                         }
                     }
@@ -654,8 +694,12 @@ impl eframe::App for App {
                         self.pin_confirm_buf.clear();
                         self.pin_reveal = false;
                         self.init_lockout_shown = false;
+                        self.slots_scanned = false;
                         self.pin_focus_requested = true;
                     } else if matches!(&next, Screen::Locked { .. }) {
+                        // Lockout state only changes via this app's own auth
+                        // attempts during unlock — refresh once on entry.
+                        self.cached_lockout = self.protector.lockout_status();
                         self.pin_focus_requested = true;
                     }
                     self.screen = next;

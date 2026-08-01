@@ -5,9 +5,12 @@
 //! Linux: sets TPM capabilities on the built binary for immediate dev use.
 
 use std::env;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+// `std::fs` is only used by the macOS bundling/codesign steps.
+#[cfg(target_os = "macos")]
+use std::fs;
 
 fn main() {
     if let Err(e) = run() {

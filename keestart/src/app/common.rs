@@ -288,18 +288,19 @@ pub fn perform_reset_all(
 
 /// Push a DA lockout warning notification when fewer than 3 attempts remain.
 ///
-/// Called both on the Locked screen (on unlock failure) and on the Locked
-/// screen's initial paint when lockout status is available. The `warned`
-/// flag prevents duplicate warnings within the same session.
+/// Takes the already-fetched lockout status (event-driven — the caller
+/// refreshes it only when it can change, e.g. on Locked-screen entry or
+/// after a failed auth attempt). The `warned` flag prevents duplicate
+/// warnings within the same session.
 pub fn maybe_warn_lockout(
-    protector: &dyn Protector,
+    lockout: Option<&keestart_core::protector::LockoutStatus>,
     notifications: &mut Vec<Notification>,
     warned: &mut bool,
 ) {
     if *warned {
         return;
     }
-    if let Some(ls) = protector.lockout_status() {
+    if let Some(ls) = lockout {
         if ls.remaining_attempts <= 3 && ls.remaining_attempts > 0 {
             *warned = true;
             let recovery = ls

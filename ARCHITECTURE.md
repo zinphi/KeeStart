@@ -473,14 +473,18 @@ binary-planting).
     `Screen::SlotManager` from Initialize context. Auto-selects the first free slot.
 - **Locked screen**: auth section (orange "Locked" indicator), PIN field + authenticate
   button (Linux), authenticates to unlock. Shows DA lockout warnings when ≤3 attempts remain.
-  "Forgot your PIN or hardware changed?" → Reset all + Manage TPM Slots buttons. Reset-all
-  requires double confirmation (inline warning + second button click).
+  TPM lockout state is queried **event-driven** — once on entry to the Locked screen and once
+  after a failed auth attempt — never polled per frame (the counter only changes via this
+  app's own auth attempts). "Forgot your PIN or hardware changed?" → Reset all + Manage TPM
+  Slots buttons. Reset-all requires double confirmation (inline warning + second button click).
 - **Main screen sections** (separated by horizontal rules):
   - Title + one-line description (with hover tooltip)
   - Auth section showing the active backend (green, with threat-model tooltip) + inactivity
-    timeout countdown and adjustable slider + Lock button + Manage TPM Slots button
+    timeout countdown and adjustable slider + Lock button + Manage TPM Slots button.
+    The Main screen performs **zero TPM interactions** — the store is already unlocked and
+    lockout state only matters at unlock time (event-driven on the Locked screen).
   - KeePassXC path row (display path, Re-detect, Browse buttons)
-  - Autostart row (checkbox, live-queried)
+  - Autostart row (checkbox, session-cached)
   - Entry list with Add / Modify / Remove / Close / Reload buttons
   - Inline confirmation dialogs (remove entry, switch DB, reset all)
   - Notification bar at the bottom (auto-dismiss after 30s, manual dismiss with × button)
@@ -512,7 +516,8 @@ binary-planting).
   TPM persistent handle slots. Accessible from Locked, Initialize, and Main screens.
   Entering from Main intentionally locks the store (secrets zeroized) — re-authentication
   is required to return.
-- Autostart toggle (live-queried, no cached state).
+- Autostart toggle (live-queried from the OS, session-cached in the GUI; refreshed only on
+  app-initiated register/deregister — never polled per frame).
 - All interactive elements have hover tooltips explaining their function.
 
 ## AuthPromptKind — platform-aware user interaction

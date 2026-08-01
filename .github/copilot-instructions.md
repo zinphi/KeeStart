@@ -56,7 +56,9 @@ holds: the validated absolute `keepassxc` path, schema version, and a single
 so it only ever exists on the one machine that created it; assumes a genuinely local,
 non-shared working directory — an NFS-mounted/roaming `$HOME` is unsupported/undefined).
 Autostart status is queried live from the OS, not
-stored. The user never chooses the store's path. Only `keestart` (GUI) writes the working
+stored. In the GUI it is session-cached (refreshed only when the app itself registers/
+deregisters autostart — the OS state can only change through the app's own actions).
+The user never chooses the store's path. Only `keestart` (GUI) writes the working
 dir; `keestart --open` only reads it. Perms: dir 0700, files 0600 (Unix) / restrictive
 per-user ACL (Windows, but confirm default `%LOCALAPPDATA%` perms aren't already sufficient
 before adding custom ACL code).

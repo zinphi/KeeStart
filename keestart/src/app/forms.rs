@@ -121,6 +121,7 @@ pub fn render_add_form(
     keepassxc_path: &Option<PathBuf>,
     notifications: &mut Vec<Notification>,
     selected: &mut Option<Uuid>,
+    cached_autostart: &mut bool,
 ) {
     let Some(form) = add_form.as_mut() else {
         return;
@@ -210,6 +211,7 @@ pub fn render_add_form(
                         unlocked,
                         form,
                         notifications,
+                        cached_autostart,
                     ) {
                         Ok(new_id) => {
                             notifications.push(notify(NotificationKind::Success(
@@ -246,6 +248,7 @@ fn submit_add_form(
     unlocked: &mut Option<UnlockedState>,
     form: &AddForm,
     notifications: &mut Vec<Notification>,
+    cached_autostart: &mut bool,
 ) -> Result<Uuid, String> {
     // ── Validate + trim fields ──────────────────────────────────────
     let title = form.title.trim();
@@ -318,6 +321,8 @@ fn submit_add_form(
                 notifications.push(notify(NotificationKind::Error(format!(
                     "Entry added, but autostart could not be enabled: {e}"
                 ))));
+            } else {
+                *cached_autostart = true;
             }
         }
     }

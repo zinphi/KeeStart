@@ -20,6 +20,12 @@
 - Autostart auto-enable only on first entry
 - Set active button disabled when already active
 - Notification wording ("Switched to" → "Opening KeePassXC with")
+- High CPU usage: removed all per-frame TPM polling (Main screen now does zero TPM I/O; Locked screen queries lockout state only on entry and after a failed auth attempt)
+- High CPU usage: autostart checkbox now reads a cached state instead of querying the OS every frame
+- High CPU usage: `store.kdbx` existence check throttled to ~1 Hz on the Main screen
+- High CPU usage: macOS code-signing validity queries throttled to once per minute on the Locked screen
+- High CPU usage: TPM slot scan on the Initialize screen runs at most once per screen entry
+- Build warning: unused `std::fs` import in `post_build.rs` on Linux (now macOS-gated)
 
 ### Changed
 - UI reorganization: KeePassXC actions moved to KeePassXC section

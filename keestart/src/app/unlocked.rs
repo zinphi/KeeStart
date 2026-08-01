@@ -12,6 +12,7 @@ use eframe::egui;
 use uuid::Uuid;
 use zeroize::Zeroize;
 
+use keestart_core::autostart;
 use keestart_core::kdbx::Store;
 use keestart_core::keepassxc;
 use keestart_core::protector::Protector;
@@ -72,14 +73,18 @@ pub struct MainScreen {
     pub last_activity: std::time::Instant,
     /// Auto-lock timeout in seconds (0 = disabled, persisted in the store).
     pub timeout_secs: u64,
-    /// Cached TPM lockout status, refreshed each frame by `App`.
-    pub cached_lockout: Option<keestart_core::protector::LockoutStatus>,
     /// Cached KeePassXC running status, refreshed at most once per second
     /// to avoid a full `/proc` scan on every frame.
     pub cached_keepassxc_running: bool,
     /// When `cached_keepassxc_running` was last refreshed (used to throttle
     /// the underlying `/proc` scan to ~1 Hz).
     last_cache_refresh: std::time::Instant,
+    /// Cached `store.kdbx` existence — `true` if the file is missing.
+    /// Refreshed at most once per second alongside the KeePassXC-status poll.
+    pub store_missing: bool,
+    /// Cached autostart registration state. Refreshed only when the app
+    /// itself registers/deregisters autostart — never polled per frame.
+    pub cached_autostart: bool,
 }
 
 impl MainScreen {
@@ -107,9 +112,10 @@ impl MainScreen {
             switch_target: None,
             last_activity: std::time::Instant::now(),
             timeout_secs: 60, // Default: 60-second auto-lock.
-            cached_lockout: None,
             cached_keepassxc_running: false,
             last_cache_refresh: std::time::Instant::now(),
+            store_missing: false,
+            cached_autostart: autostart::is_registered().unwrap_or(false),
         }
     }
 
@@ -148,9 +154,10 @@ impl MainScreen {
             switch_target: None,
             last_activity: std::time::Instant::now(),
             timeout_secs,
-            cached_lockout: None,
             cached_keepassxc_running: false,
             last_cache_refresh: std::time::Instant::now(),
+            store_missing: false,
+            cached_autostart: autostart::is_registered().unwrap_or(false),
         }
     }
 
@@ -160,14 +167,6 @@ impl MainScreen {
     /// event). Prevents the auto-lock from triggering.
     pub fn reset_idle(&mut self) {
         self.last_activity = std::time::Instant::now();
-    }
-
-    /// Return the cached TPM lockout status.
-    ///
-    /// This is populated each frame by `App` before calling `render_main`.
-    #[must_use]
-    pub fn lockout_status(&self) -> Option<keestart_core::protector::LockoutStatus> {
-        self.cached_lockout.clone()
     }
 }
 
@@ -227,13 +226,18 @@ pub fn render_main(
     // The /proc scan behind is_running() is expensive — refresh it on
     // the same ~1s cadence as the auto-lock countdown repaint.
     let now = std::time::Instant::now();
-    if main.unlocked.is_some() && now.duration_since(main.last_cache_refresh).as_millis() >= 900 {
+    if now.duration_since(main.last_cache_refresh).as_millis() >= 900 {
         main.last_cache_refresh = now;
-        main.cached_keepassxc_running = main
-            .keepassxc_path
-            .as_deref()
-            .and_then(keepassxc::is_running)
-            .is_some();
+        if main.unlocked.is_some() {
+            main.cached_keepassxc_running = main
+                .keepassxc_path
+                .as_deref()
+                .and_then(keepassxc::is_running)
+                .is_some();
+        }
+        // `store.kdbx` may be deleted externally (e.g. by a reset or manual
+        // cleanup); a missing store means we must fall back to Initialize.
+        main.store_missing = !workdir.store_path().is_file();
     }
 
     // ── Render all sections in order ─────────────────────────────────
@@ -254,6 +258,7 @@ pub fn render_main(
             keepassxc_path,
             notifications,
             selected,
+            cached_autostart,
             ..
         } = &mut *main;
         crate::app::forms::render_add_form(
@@ -265,6 +270,7 @@ pub fn render_main(
             keepassxc_path,
             notifications,
             selected,
+            cached_autostart,
         );
     }
 
