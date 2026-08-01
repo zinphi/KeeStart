@@ -2020,9 +2020,9 @@ dependencies = [
 
 [[package]]
 name = "keepass"
-version = "0.13.17"
+version = "0.13.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2765eb6c9966956f5b421f44657140856accd7a769151dd47811d81ff2d8e8df"
+checksum = "0b46c6b5f891223713a7ca3b922bba92fedfe8acc895c4da852071224a38c9d9"
 dependencies = [
  "aes",
  "base64",
