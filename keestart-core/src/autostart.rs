@@ -1,7 +1,7 @@
 //! Per-OS autostart (login item) registration — no admin required.
 //!
 //! Autostart status is always queried LIVE from the OS, never cached in the
-//! private store (see plan.md's Working directory & data model). Registers
+//! private store (see ARCHITECTURE.md's Working directory & data model). Registers
 //! `keestart-open` to run at login with NO arguments (the login path passes
 //! no CLI args to reduce tamper surface — this module only decides WHERE and
 //! HOW the OS launches the binary, not what arguments it receives).

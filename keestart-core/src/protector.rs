@@ -1,11 +1,11 @@
 //! `Protector`: the mandatory hardware-throttled secret wrapper.
 //!
 //! Defines the cross-platform abstraction and the on-disk sealed-blob wire
-//! format; see `plan.md`'s "Protection model" section for the full security
+//! format; see `ARCHITECTURE.md`'s "Protection model" section for the full security
 //! rationale. Concrete per-OS backends (Windows Hello / macOS Secure Enclave
 //! / Linux TPM2+PIN) are real, hardware-gated work landing in a later step —
 //! each needs a spike on real hardware before shipping (Phase 3 in
-//! `plan.md`), so none is implemented here yet. This module only provides the
+//! `ARCHITECTURE.md`), so none is implemented here yet. This module only provides the
 //! trait, the fixed key id, and the self-describing sealed-blob format that
 //! every backend will produce/consume.
 
@@ -21,7 +21,7 @@ pub struct LockoutStatus {
     /// The lockout recovery time in seconds, if the chip reports it.
     pub recovery_time_secs: Option<u32>,
     /// A security warning, shown during initialization if the Lockout
-    /// hierarchy was already locked by another service (see plan.md).
+    /// hierarchy was already locked by another service (see ARCHITECTURE.md).
     pub lockout_warning: Option<String>,
 }
 

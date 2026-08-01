@@ -2,7 +2,7 @@
 //!
 //! Single binary with two modes:
 //! - **Normal mode** (no args): egui/eframe GUI. The only mode that writes
-//!   the working directory (see plan.md's Architecture section). Manages
+//!   the working directory (see ARCHITECTURE.md's Architecture section). Manages
 //!   main-DB entries, the active entry, autostart, and reset.
 //! - **`--open` mode**: GUI-less login launcher (replaces the former
 //!   `keestart-open` binary). Unwraps the sealed secret, opens the private
@@ -71,7 +71,7 @@ fn main() -> eframe::Result<()> {
     )
 }
 
-/// One-shot login launcher (see plan.md's `keestart --open` dataflow).
+/// One-shot login launcher (see ARCHITECTURE.md's `keestart --open` dataflow).
 ///
 /// Steps (each logged individually to `<workdir>/login.log`):
 /// 1. resolve workdir

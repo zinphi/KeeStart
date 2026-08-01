@@ -4,7 +4,7 @@
 //! Resolved via the `directories` crate; overridable via `KEESTART_HOME` for
 //! tests only. Perms: dir 0700 / files 0600 on Unix. On Windows we rely on
 //! `%LOCALAPPDATA%`'s default owner-only NTFS ACL rather than pre-building
-//! custom ACL-hardening code against an unconfirmed premise (see plan.md's
+//! custom ACL-hardening code against an unconfirmed premise (see ARCHITECTURE.md's
 //! "Windows working-dir ACL" note) — a one-time `icacls` check belongs here
 //! before any such code is added.
 

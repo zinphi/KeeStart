@@ -1,7 +1,15 @@
-# Plan: KeeStart — cross-platform KeePassXC auto-open setup tool
+# KeeStart Architecture Design Document
 
-> Name: **KeeStart** (workspace `keestart`). Single binary: `keestart` (GUI/management AND
-> login launcher via `--open` flag). Shared lib `keestart-core`.
+> **Name:** KeeStart (workspace `keestart`). Single binary: `keestart` (GUI/management AND
+> login launcher via `--autostart` / `--open` flags). Shared lib `keestart-core`.
+>
+> **Status:** Implemented and operational on Linux (TPM2+PIN), macOS (Secure Enclave),
+> Windows (Windows Hello). This document reflects the current architecture as-built,
+> not a forward-looking plan.
+>
+> This is the **single source of truth** for KeeStart's architecture. All significant
+> design decisions, security models, dataflows, and implementation details are documented
+> here. See [CONTRIBUTING.md](CONTRIBUTING.md) for the update pipeline.
 
 ## TL;DR
 A Rust tool (Windows/Linux/macOS) that manages a small set of KeePassXC main-DB

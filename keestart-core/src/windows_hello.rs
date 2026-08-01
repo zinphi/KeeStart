@@ -9,7 +9,7 @@
 //! is empirically verified against real Windows Hello hardware by the
 //! `#[ignore]`d `provision_wrap_unwrap_roundtrip_against_real_windows_hello`
 //! test below (run manually, interactively: it needs a real Windows Hello
-//! prompt completed 3 times). See plan.md's Phase 3 spike.
+//! prompt completed 3 times). See ARCHITECTURE.md's Phase 3 spike.
 //!
 //! `sign_challenge` auto-provisions the key if it doesn't exist yet, so
 //! callers only need to call `wrap` (not `provision` + `wrap`) — one

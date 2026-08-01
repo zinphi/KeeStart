@@ -4,7 +4,7 @@ KeeStart sets up passwordless-at-login opening of a KeePassXC main database. It 
 private, tool-owned KDBX store (never opened by real KeePassXC) of main-DB credentials,
 with exactly one entry "active" at a time; the store's own master secret is
 protected by the platform's hardware-backed, anti-hammering authentication.
-**`plan.md` in the repo root is the single source of truth** — read it before proposing
+**`ARCHITECTURE.md` in the repo root is the single source of truth** — read it before proposing
 changes and keep it in sync.
 
 ## What this project is
@@ -36,7 +36,7 @@ resolve that entry's main-DB/keyfile paths → spawn ONE
 
 Only ONE main DB is ever opened by `keestart --open` — there is no cascade, no loop, no
 multi-invocation. Switching which DB is active is a separate, GUI-only, attended flow (see
-plan.md's "Switch active DB flow") that locks + gracefully terminates any running
+ARCHITECTURE.md's "Switch active DB flow") that locks + gracefully terminates any running
 `keepassxc` before relaunching with the newly active entry; `keestart --open` never does this.
 
 No sockets, no network, no telemetry, no plugin/dynamic loading beyond the one `keepassxc`
@@ -110,7 +110,7 @@ before adding custom ACL code).
   a bespoke per-OS mitigation for this; state it in the GUI's threat-model notice instead.
 - Hostname is not used anywhere in this design (the store is per-machine and non-roaming,
   so there is nothing to disambiguate by host) — never introduce hostname-based logic
-  without updating `plan.md` first.
+  without updating `ARCHITECTURE.md` first.
 - Keep the dependency set small and pinned; gate CI with `cargo audit` + `cargo deny`.
 
 ## Rust coding style
@@ -156,9 +156,9 @@ before adding custom ACL code).
   the `keestart` binary's `--open` path). CI runs `cargo audit` + `cargo deny`.
 
 ## AI development workflow rules
-- **Read `plan.md` first**, follow its architecture/security decisions, and keep it in sync. Do
+- **Read `ARCHITECTURE.md` first**, follow its architecture/security decisions, and keep it in sync. Do
   not silently diverge — if a change touches architecture, security, dependencies, or how
-  secrets flow, call it out and update `plan.md`.
+  secrets flow, call it out and update `ARCHITECTURE.md`.
 - **Minimal, focused diffs.** Change only what the task needs. Don't refactor, rename, or
   reformat unrelated code; don't add unrequested features.
 - **Don't touch code you didn't change** with new comments/docstrings/annotations.
@@ -175,7 +175,20 @@ before adding custom ACL code).
 - Write tests for new logic; keep functions small and names honest.
 - When unsure, pick the simplest, smallest-attack-surface option and note the assumption.
 
+## Update pipeline
+
+When making changes, follow this order to keep all documentation consistent:
+
+1. **Code files** (`.rs`) — implement the change
+2. **`ARCHITECTURE.md`** — update if architecture, security model, dataflow, or design decisions changed
+3. **`README.md`** — update if user-facing behavior, setup steps, or troubleshooting changed
+4. **`CONTRIBUTING.md`** — update if build pipeline or project structure changed
+5. **`CHANGELOG.md`** — add entry summarizing the change
+6. **`CodingStyleChecklist.md`** — update if new entities were added or modified
+
+**`:warning: CRITICAL: The Architecture Document (ARCHITECTURE.md) is the SINGLE SOURCE OF TRUTH. Any change that contradicts it WILL be rejected. Update it FIRST, then implement, then test.`**
+
 ## When unsure
 Prefer the simplest, smallest-attack-surface option. If a change adds a dependency, network
 access, background process, or a new way secrets are handled, flag it explicitly and update
-`plan.md`.
+`ARCHITECTURE.md`.

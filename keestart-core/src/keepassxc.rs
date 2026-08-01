@@ -2,7 +2,7 @@
 //!
 //! The graceful-terminate primitive used only by the GUI's switch-active-DB
 //! flow (SIGTERM on Unix / `WM_CLOSE` on Windows) is in this module and
-//! structurally excluded from the `keestart --open` login path (see plan.md's
+//! structurally excluded from the `keestart --open` login path (see ARCHITECTURE.md's
 //! Architecture section — the single-binary design means `--open` simply
 //! never calls these functions).
 
@@ -138,7 +138,7 @@ fn validate(path: &Path) -> Result<PathBuf, KeepassxcError> {
 ///
 /// Does not wait for the child to exit; the login path never waits at all,
 /// and the GUI's switch flow only uses this as a live credential check (a
-/// failed open surfaces as an early exit/error from the child, see plan.md).
+/// failed open surfaces as an early exit/error from the child, see ARCHITECTURE.md).
 ///
 /// # Errors
 /// Returns [`KeepassxcError::Io`] if the process cannot be spawned or its
@@ -206,7 +206,7 @@ pub fn spawn(
 ///
 /// Safe to call unconditionally: if no instance is running, `keepassxc`
 /// itself treats this as a harmless no-op and exits successfully (confirmed
-/// in `keepassxc`'s own source — see plan.md's "Verified KeePassXC
+/// in `keepassxc`'s own source — see ARCHITECTURE.md's "Verified KeePassXC
 /// CLI/process mechanics").
 ///
 /// # Errors
@@ -276,7 +276,7 @@ pub use sysinfo::Pid;
 /// currently running for the current user, returning its PID if so.
 ///
 /// Used by the GUI's switch-active-DB flow and by its passive "currently
-/// open: <title>" status indicator (see plan.md). Never used by
+/// open: <title>" status indicator (see ARCHITECTURE.md). Never used by
 /// `keestart --open`, which never needs to discover or touch other processes.
 ///
 /// On Linux, matches by process name (`keepassxc`) first because reading
@@ -388,7 +388,7 @@ fn same_executable(a: &Path, b: &Path) -> bool {
 /// Returns `true` if the process exited within `timeout`, `false` otherwise.
 /// Deliberately does NOT escalate to a forceful kill on timeout — a forced
 /// kill risks data loss and is a second, less-safe code path for marginal
-/// benefit (see plan.md's Switch active DB flow: fail closed, not forceful).
+/// benefit (see ARCHITECTURE.md's Switch active DB flow: fail closed, not forceful).
 ///
 /// Treats zombie/dead processes the same as fully-gone processes: a zombie
 /// is a terminated process that simply hasn't been reaped yet — it is NOT

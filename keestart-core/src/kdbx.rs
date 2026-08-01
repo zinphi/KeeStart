@@ -78,7 +78,7 @@ impl Store {
     ///
     /// A low KDF cost is safe here because the wrapped key is a full-entropy
     /// 256-bit CSPRNG secret, not a human-chosen password; an expensive KDF
-    /// would only add login latency for no real gain (see `plan.md`).
+    /// would only add login latency for no real gain (see `ARCHITECTURE.md`).
     #[must_use]
     pub fn new() -> Self {
         let mut db = KpDatabase::new();
@@ -329,7 +329,7 @@ impl Store {
 /// real main KeePassXC database at `main_db_path`, without modifying it.
 ///
 /// Used by the GUI's Add-main-DB flow to fail fast on bad credentials rather
-/// than storing them unverified (see plan.md's security requirement #5).
+/// than storing them unverified (see ARCHITECTURE.md's security requirement #5).
 /// Main databases protected by a hardware challenge-response key are
 /// unsupported by this tool and are not specially detected here — opening
 /// one will simply fail the same way wrong credentials would.

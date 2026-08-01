@@ -1,0 +1,7 @@
+# Security-sensitive paths
+keestart-core/src/protector.rs
+keestart-core/src/tpm_pin.rs
+keestart-core/src/mac_secure_enclave.rs
+keestart-core/src/windows_hello.rs
+keestart-core/src/secret.rs
+keestart/src/protector.rs

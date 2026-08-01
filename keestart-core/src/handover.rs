@@ -2,7 +2,7 @@
 //! private store, resolve the active entry, and spawn exactly ONE
 //! `keepassxc` process. Shared by `keestart --open` and the GUI's initial
 //! "Open now" — the GUI's attended Switch Active DB flow layers on top of
-//! this rather than living inside it (see plan.md).
+//! this rather than living inside it (see ARCHITECTURE.md).
 
 use std::fs::File;
 
@@ -15,7 +15,7 @@ use crate::workdir::{Workdir, WorkdirError};
 /// Errors from the one-shot handover flow. Every variant is a legitimate,
 /// expected "nothing to do" or "fail closed" outcome at login — the login
 /// path logs these (redacted) and exits quietly rather than retrying or
-/// taking any forceful action (see plan.md's `keestart --open` dataflow).
+/// taking any forceful action (see ARCHITECTURE.md's `keestart --open` dataflow).
 #[derive(Debug, thiserror::Error)]
 pub enum HandoverError {
     /// The working directory or sealed blob could not be read.
