@@ -172,7 +172,8 @@ if command -v tpm2_getcap &>/dev/null && [[ -n "$TPM_DEV" ]]; then
         ok "TPM is accessible via tpm2-tools"
     else
         warn "TPM is NOT accessible via tpm2-tools."
-        warn "You may need: sudo setcap cap_dac_override=ep /path/to/keestart"
+        warn "Ensure the TPM capability is set (see linux-support/install.sh for the"
+        warn "installed binary, or 'cargo post build' for dev builds)."
     fi
 fi
 
@@ -206,39 +207,15 @@ fi
 echo ""
 step "Checking cargo subcommands …"
 
+# cargo-post runs post_build.rs, whose Linux branch sets the TPM
+# capability on the *dev* build (target/debug|release/keestart) so it
+# works immediately without sudo on every run. The *installed* binary's
+# capability is handled by linux-support/install.sh.
 if command -v cargo-post &>/dev/null; then
-    ok "cargo-post available"
+    ok "cargo-post available (dev-build TPM capability hook)"
 else
-    warn "cargo-post not found (optional, for post-build hooks)"
-fi
-
-if command -v cargo-bundle &>/dev/null; then
-    ok "cargo-bundle available"
-else
-    warn "cargo-bundle not found (optional, for .app bundling — macOS only)"
-fi
-
-# ------------------------------------------------------------------
-# 7. setcap capability (guided, optional)
-# ------------------------------------------------------------------
-echo ""
-step "Checking TPM capability workaround …"
-
-BINARY_PATH="${1:-}"
-if [[ -z "$BINARY_PATH" ]]; then
-    BINARY_PATH="./target/release/keestart"
-fi
-
-if [[ -f "$BINARY_PATH" ]]; then
-    if getcap "$BINARY_PATH" 2>/dev/null | grep -q "cap_dac_override"; then
-        ok "cap_dac_override already set on $BINARY_PATH"
-    else
-        warn "cap_dac_override NOT set on $BINARY_PATH"
-        warn "Without this capability, TPM access may fail on modern kernels (5.10+)."
-        step "Run (as root): sudo setcap cap_dac_override=ep $BINARY_PATH"
-    fi
-else
-    warn "Binary not found at $BINARY_PATH (build first, then re-run with path)"
+    warn "cargo-post not found (optional — run 'cargo post build --package keestart'"
+    warn "                       to set the TPM capability on dev builds)"
 fi
 
 # ------------------------------------------------------------------
@@ -253,10 +230,10 @@ echo "  Build:     cargo build --release"
 echo "  Run:       ./target/release/keestart"
 echo "  Autostart: ./target/release/keestart --autostart"
 echo ""
-echo "  If TPM access fails at runtime, run (as root):"
-echo "    sudo setcap cap_dac_override=ep $(realpath "${BINARY_PATH}")"
-echo "    # OR"
-echo "    sudo usermod -aG tss \$USER && newgrp tss"
+echo "  TPM access (prompts for your PIN):"
+echo "    dev build      → cargo post build --package keestart (sets cap on build binary)"
+echo "    installed      → linux-support/install.sh (sets cap on ~/.local/bin/keestart)"
+echo "    group access   → sudo usermod -aG tss \$USER && newgrp tss"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
 log "Setup finished successfully — $(date)"
