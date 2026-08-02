@@ -330,6 +330,11 @@ fn submit_add_form(
                 ))));
             } else {
                 *cached_autostart = true;
+                // Same notification as manually ticking the Auto-open
+                // checkbox, so the user knows login auto-open is active.
+                notifications.push(notify(NotificationKind::Success(
+                    "Autostart enabled".to_string(),
+                )));
             }
         }
     }
