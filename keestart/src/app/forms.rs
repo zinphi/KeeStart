@@ -271,11 +271,18 @@ fn submit_add_form(
         .map_err(|e| format!("could not open the main database with these credentials: {e}"))?;
 
     // Track whether this is the first entry being added (for autostart
-    // auto-enable below). Must be computed before the Option is moved.
-    let first_entry = unlocked.is_none();
+    // auto-enable below). "First" means the store holds no entries yet —
+    // the store itself may already exist (created by setup or unlock), so
+    // this must be computed from the store contents, not from `unlocked`.
+    let first_entry = unlocked
+        .as_ref()
+        .is_none_or(|s| s.store.entries().next().is_none());
 
-    // ── If this is the first entry, create the protector + store ────
-    if first_entry {
+    // ── If no store exists yet, create the protector + store ────────
+    // Only reached on the legacy path where the store was never created
+    // (e.g. a store-less first run). When the store already exists (the
+    // normal setup/unlock flow), it must NOT be re-created here.
+    if unlocked.is_none() {
         workdir.ensure_created().map_err(|e| e.to_string())?;
         // Generate a fresh 256-bit master secret from the OS CSPRNG.
         let master_secret = pwgen::generate_master_secret().map_err(|e| e.to_string())?;
@@ -310,9 +317,9 @@ fn submit_add_form(
         .map_err(|e| e.to_string())?;
 
     // ── Auto-enable autostart on first entry ──────────────────────
-    // Only register when this IS the first entry (unlocked was None
-    // above and we just created the protector + store). Subsequent
-    // additions are idempotent — autostart is already registered.
+    // Only register when this IS the first entry (the store held no
+    // entries before this add). Subsequent additions are idempotent —
+    // autostart is already registered.
     if first_entry {
         if let Some(exe) = keestart_open_exe_path() {
             if let Err(e) = autostart::register(&exe) {

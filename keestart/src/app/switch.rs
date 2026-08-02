@@ -102,6 +102,10 @@ pub fn tick_switch(workdir: &Workdir, main: &mut MainScreen) {
                 "KeePassXC closed".to_string(),
             )));
         }
+        // Critical transition: the close completed (and possibly a new instance
+        // was spawned). Refresh the cached running state immediately instead of
+        // waiting up to the 5 s passive poll for the "currently open" marker.
+        main.refresh_status(workdir);
         return;
     }
 
@@ -400,6 +404,11 @@ pub fn begin_switch(workdir: &Workdir, main: &mut MainScreen, target: uuid::Uuid
                         "Opening KeePassXC with '{}'",
                         entry.title
                     ))));
+                // Critical transition: a new KeePassXC instance was started.
+                // Refresh the cached running state immediately so the
+                // "currently open" marker is correct without waiting for the
+                // 5 s passive poll.
+                main.refresh_status(workdir);
             }
             Err(e) => {
                 main.notifications

@@ -670,18 +670,35 @@ impl eframe::App for App {
                         // No TPM interactions on the Main screen — the store is
                         // already unlocked and lockout state only matters at
                         // unlock time (event-driven on the Locked screen).
-                        let locked = unlocked::render_main(ui, protector_ref, workdir, main);
+                        use unlocked::MainAction;
+                        let action = unlocked::render_main(ui, protector_ref, workdir, main);
                         if main.open_slot_manager {
                             main.open_slot_manager = false;
                             // Slot Manager entry from Unlocked intentionally redirects to
                             // Locked on return — see ReturnScreen::Locked doc comment.
                             next_screen = Some(Screen::SlotManager { return_to: ReturnScreen::Locked });
-                        } else if locked {
-                            self.pin_buf.clear();
-                            self.lockout_warned = false;
-                            next_screen = Some(Screen::Locked { error: None, signing_note: None });
-                        } else if main.store_missing {
-                            next_screen = Some(Screen::Initialize);
+                        } else {
+                            match action {
+                                MainAction::Lock => {
+                                    self.pin_buf.clear();
+                                    self.lockout_warned = false;
+                                    next_screen = Some(Screen::Locked { error: None, signing_note: None });
+                                }
+                                MainAction::Reset => {
+                                    // The user completed "Reset all" — abandon the
+                                    // stale MainScreen and go straight to setup, with
+                                    // the same confirmation the Locked-screen reset shows.
+                                    self.notifications.push(notify(NotificationKind::Success(
+                                        "Store reset. Set up again.".to_string(),
+                                    )));
+                                    next_screen = Some(Screen::Initialize);
+                                }
+                                MainAction::None => {
+                                    if main.store_missing {
+                                        next_screen = Some(Screen::Initialize);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -693,7 +710,10 @@ impl eframe::App for App {
                         self.pin_buf.clear();
                         self.pin_confirm_buf.clear();
                         self.pin_reveal = false;
-                        self.init_lockout_shown = false;
+                        // `init_lockout_shown` is intentionally NOT reset here:
+                        // re-entering Initialize after Slot Manager (or after a
+                        // key-mismatch redirect) must not re-surface the one-time
+                        // DA-lockout warning. It stays false only on a fresh session.
                         self.slots_scanned = false;
                         self.pin_focus_requested = true;
                     } else if matches!(&next, Screen::Locked { .. }) {

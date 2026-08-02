@@ -399,6 +399,18 @@ via slider). On any user interaction (button click or keyboard event), the count
 After the timeout elapses without interaction, the store is automatically locked (returns to
 `Screen::Locked`). The countdown is displayed in the Auth section as `Auto-lock: Xs / Ys`.
 
+## Idle CPU on Linux/Wayland (known upstream issue)
+On Linux Wayland, an idle visible window can leave a core at ~70% with the app doing
+essentially nothing. Profiling (`perf` + `strace`) attributes this to a winit/eframe
+Wayland event-loop spin: the `wl_display` socket is continuously readable, so winit's
+`read()` on it returns immediately and repaints repeatedly without any app-level
+repaint request — keestart's own frame is idle (egui ~0.2% of samples) and the Locked
+screen (which schedules zero periodic work) exhibits the same behavior, confirming it is
+not caused by keestart code. A focused text field or mouse hover adds a second, separate
+upstream cost. Mitigation: launch with `WINIT_UNIX_BACKEND=x11` (forces X11/XWayland);
+idle CPU then drops to ~0–1%. No keestart-side workaround is available without patching
+winit/eframe.
+
 ## Platform integration (per-user, no admin)
 Tool-managed working dir (NON-roaming — the wrapped secret is TPM/SEP device-bound and must
 not roam to other machines), resolved via `directories` (`KEESTART_HOME` test override):
@@ -488,13 +500,15 @@ binary-planting).
   - Entry list with Add / Modify / Remove / Close / Reload buttons
   - Inline confirmation dialogs (remove entry, switch DB, reset all)
   - Notification bar at the bottom (auto-dismiss after 30s, manual dismiss with × button)
-- **Add main DB**: form (title, path, optional keyfile, password). Flow: resolve+validate
-  keepassxc absolute path (once) → verify supplied creds actually open the DB → reject if
-  the same absolute path is already registered → write/update the entry (auto-marks itself
-  active if it's the first entry ever) → ensure autostart registered. An empty password is
-  valid for keyfile-only DBs. The typed password is revealed only while a hold-to-reveal
-  button is pressed; after the entry is added, its password is never displayed anywhere
-  again.
+- **Add main DB**: form (title, path, optional keyfile, password). The form is **pre-opened
+  automatically** when the store holds no entries yet (the state right after first-time
+  setup, or after the last entry was removed) so onboarding requires no extra click. Flow:
+  resolve+validate keepassxc absolute path (once) → verify supplied creds actually open the
+  DB → reject if the same absolute path is already registered → write/update the entry
+  (auto-marks itself active if it's the first entry ever) → ensure autostart registered.
+  An empty password is valid for keyfile-only DBs. The typed password is revealed only
+  while a hold-to-reveal button is pressed; after the entry is added, its password is
+  never displayed anywhere again.
 - **List**: selectable list of managed main-DB entries (titles/paths only; no passwords
   shown); shows which entry is active and a passive "currently open" marker. **Add /
   Modify / Remove / Close / Reload buttons sit directly next to the list** and act on its

@@ -185,12 +185,17 @@ pub fn render_confirm_switch(ui: &mut egui::Ui, workdir: &Workdir, main: &mut Ma
 /// - The autostart registration
 ///
 /// User's KeePassXC `.kdbx` files on disk are NEVER touched.
+///
+/// Returns `true` when the reset was confirmed and completed successfully.
+/// The caller must then leave the Main screen immediately (the store and
+/// protector key no longer exist).
 pub fn render_confirm_reset(
     ui: &mut egui::Ui,
     protector: &dyn Protector,
     workdir: &Workdir,
     main: &mut MainScreen,
-) {
+) -> bool {
+    let mut reset_done = false;
     ui.separator();
 
     // Step 1: Show the "Reset all" button and "Manage TPM Slots" (always visible).
@@ -214,7 +219,7 @@ pub fn render_confirm_reset(
 
     // Step 2: If not confirmed yet, stop here.
     if !main.confirm_reset {
-        return;
+        return reset_done;
     }
 
     // Step 3: Show the detailed warning with a second confirmation.
@@ -239,8 +244,10 @@ pub fn render_confirm_reset(
             // protector key, and removing store/sealed files.
             match perform_reset_all(protector, workdir) {
                 Ok(()) => {
-                    // Reset to first-run state: user will see the Initialize screen.
-                    *main = MainScreen::first_run();
+                    // Flag the completed reset — the caller (Main screen
+                    // orchestrator) abandons this MainScreen and transitions
+                    // to Initialize immediately.
+                    reset_done = true;
                 }
                 Err(e) => {
                     main.notifications.push(notify(NotificationKind::Error(e)));
@@ -252,4 +259,6 @@ pub fn render_confirm_reset(
             main.confirm_reset = false;
         }
     });
+
+    reset_done
 }

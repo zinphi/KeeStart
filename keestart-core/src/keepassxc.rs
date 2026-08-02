@@ -10,6 +10,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::secret::{ExposeSecret, SecretString};
@@ -272,6 +273,15 @@ pub fn lock_with_timeout(keepassxc_path: &Path, timeout: Duration) -> Result<(),
 /// callers don't need a direct dependency on it.
 pub use sysinfo::Pid;
 
+/// Process-table cache shared across `is_running()` calls.
+///
+/// Reused so the passive "currently open" status poll doesn't rebuild and
+/// drop a full `sysinfo::System` (with its per-PID memory/stat/argument
+/// allocations) on every call. Only the process table is ever refreshed.
+/// Uncontended in practice — both the GUI and `keestart --open` are
+/// single-threaded with respect to this call — so a plain `Mutex` suffices.
+static SYSTEM: OnceLock<Mutex<sysinfo::System>> = OnceLock::new();
+
 /// Detect whether `keepassxc` (at the given validated absolute path) is
 /// currently running for the current user, returning its PID if so.
 ///
@@ -285,7 +295,16 @@ pub use sysinfo::Pid;
 /// path comparison when `exe()` succeeds.
 #[must_use]
 pub fn is_running(keepassxc_path: &Path) -> Option<Pid> {
-    let mut system = sysinfo::System::new_all();
+    // Reuse a cached `System` and refresh only the process table. This avoids
+    // the expensive `new_all()` flood (memory/cpu/disk/netstat categories we
+    // never read) and the per-call allocation/drop of every `Process`
+    // (per-PID stat/args churn that dominated profiling of the idle Main
+    // screen under the old once-a-second `new_all()` + full re-scan).
+    let mut system = SYSTEM
+        .get_or_init(|| Mutex::new(sysinfo::System::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // `true` removes PIDs that have exited, so a quit keepassxc is detected.
     system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
 
     system

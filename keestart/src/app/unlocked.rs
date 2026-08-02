@@ -40,7 +40,7 @@ pub struct UnlockedState {
 /// unlocked — forms, confirmations, the switch/close state machine, idle
 /// tracking, and per-screen notifications.
 pub struct MainScreen {
-    /// The unlocked store state (`None` while locked or during first-run).
+    /// The unlocked store state (`None` while locked).
     pub unlocked: Option<UnlockedState>,
     /// Resolved path to the KeePassXC executable (`None` if not yet found).
     pub keepassxc_path: Option<PathBuf>,
@@ -73,57 +73,45 @@ pub struct MainScreen {
     pub last_activity: std::time::Instant,
     /// Auto-lock timeout in seconds (0 = disabled, persisted in the store).
     pub timeout_secs: u64,
-    /// Cached KeePassXC running status, refreshed at most once per second
-    /// to avoid a full `/proc` scan on every frame.
+    /// Cached KeePassXC running status, refreshed every few seconds to keep
+    /// the passive "currently open" marker fresh without a per-frame
+    /// `/proc` scan.
     pub cached_keepassxc_running: bool,
-    /// When `cached_keepassxc_running` was last refreshed (used to throttle
-    /// the underlying `/proc` scan to ~1 Hz).
+    /// When `cached_keepassxc_running`/`store_missing` were last refreshed
+    /// (used to throttle the underlying `/proc` scan; the active switch/close
+    /// flow polls `is_running_by_pid` directly instead).
     last_cache_refresh: std::time::Instant,
     /// Cached `store.kdbx` existence — `true` if the file is missing.
-    /// Refreshed at most once per second alongside the KeePassXC-status poll.
+    /// Refreshed on the same slow cadence as the KeePassXC-status poll.
     pub store_missing: bool,
     /// Cached autostart registration state. Refreshed only when the app
     /// itself registers/deregisters autostart — never polled per frame.
     pub cached_autostart: bool,
 }
 
-impl MainScreen {
-    /// Create a MainScreen for a first-run situation (no store yet).
-    ///
-    /// The AddForm is pre-opened so the user can immediately register their
-    /// first database entry. KeePassXC is auto-detected if possible.
-    #[must_use]
-    pub fn first_run() -> Self {
-        Self {
-            unlocked: None,
-            // Try to auto-detect KeePassXC on startup (searches PATH + known locations).
-            keepassxc_path: keepassxc::resolve_path(None).ok(),
-            // Pre-open the Add form for immediate onboarding.
-            add_form: Some(super::forms::AddForm::default()),
-            modify_form: None,
-            notifications: Vec::new(),
-            selected: None,
-            confirm_remove_target: None,
-            confirm_reset: false,
-            open_slot_manager: false,
-            lock_requested: false,
-            pending_switch: None,
-            switch_phase: SwitchPhase::Idle,
-            switch_target: None,
-            last_activity: std::time::Instant::now(),
-            timeout_secs: 60, // Default: 60-second auto-lock.
-            cached_keepassxc_running: false,
-            last_cache_refresh: std::time::Instant::now(),
-            store_missing: false,
-            cached_autostart: autostart::is_registered().unwrap_or(false),
-        }
-    }
+/// The outcome of a single frame of the main management screen.
+///
+/// Used by `App` to decide whether to stay on the Main screen, transition to
+/// the Locked screen (store locked), or jump to the Initialize screen (the
+/// user completed a full reset — the `MainScreen` state is no longer valid).
+pub enum MainAction {
+    /// Stay on the Main screen.
+    None,
+    /// The store was locked — transition to `Screen::Locked`.
+    Lock,
+    /// The user confirmed and completed "Reset all" — transition to
+    /// `Screen::Initialize`.
+    Reset,
+}
 
+impl MainScreen {
     /// Create a MainScreen from an already-unlocked store.
     ///
     /// Restores the KeePassXC path from the store's settings (falling back
     /// to auto-detection), selects the active entry, and loads the persisted
-    /// timeout value.
+    /// timeout value. When the store holds no entries yet (the state right
+    /// after first-time setup), the Add form is pre-opened so the user can
+    /// immediately register their first database.
     #[must_use]
     pub fn unlocked(unlocked: UnlockedState) -> Self {
         // Restore KeePassXC path from store, or auto-detect.
@@ -138,10 +126,18 @@ impl MainScreen {
         // Load persisted timeout from store (defaults to 60 if not set).
         let timeout_secs = unlocked.store.timeout_secs();
 
+        // First-run: pre-open the Add form when no database is registered yet.
+        let has_entries = unlocked.store.entries().next().is_some();
+        let add_form = if has_entries {
+            None
+        } else {
+            Some(super::forms::AddForm::default())
+        };
+
         Self {
             unlocked: Some(unlocked),
             keepassxc_path,
-            add_form: None,
+            add_form,
             modify_form: None,
             notifications: Vec::new(),
             selected,
@@ -155,7 +151,11 @@ impl MainScreen {
             last_activity: std::time::Instant::now(),
             timeout_secs,
             cached_keepassxc_running: false,
-            last_cache_refresh: std::time::Instant::now(),
+            // Expired so the first rendered frame refreshes the KeePassXC
+            // running state immediately (the passive poll below is throttled
+            // to ~5 s, but opening the Main screen is a critical transition
+            // that must reflect reality at once).
+            last_cache_refresh: std::time::Instant::now() - Duration::from_secs(5),
             store_missing: false,
             cached_autostart: autostart::is_registered().unwrap_or(false),
         }
@@ -167,6 +167,25 @@ impl MainScreen {
     /// event). Prevents the auto-lock from triggering.
     pub fn reset_idle(&mut self) {
         self.last_activity = std::time::Instant::now();
+    }
+
+    /// Refresh the passively-cached KeePassXC running state and the
+    /// `store.kdbx` existence check immediately, resetting the throttle
+    /// window.
+    ///
+    /// Used by both the periodic ~5 s poll and by critical transitions
+    /// (Main screen open, after close/open/reload) so the UI never reflects
+    /// a stale "currently open"/"store missing" state.
+    pub fn refresh_status(&mut self, workdir: &Workdir) {
+        self.cached_keepassxc_running = self
+            .keepassxc_path
+            .as_deref()
+            .and_then(keepassxc::is_running)
+            .is_some();
+        // `store.kdbx` may be deleted externally (e.g. by a reset or manual
+        // cleanup); a missing store means we must fall back to Initialize.
+        self.store_missing = !workdir.store_path().is_file();
+        self.last_cache_refresh = std::time::Instant::now();
     }
 }
 
@@ -184,13 +203,13 @@ impl MainScreen {
 /// Also handles auto-lock: if `timeout_secs` is non-zero and no user
 /// interaction has occurred within that time window, the store is locked.
 ///
-/// Returns `true` if the store was locked (transition to `Screen::Locked`).
+/// Returns a [`MainAction`] describing the screen outcome for the caller.
 pub fn render_main(
     ui: &mut egui::Ui,
     protector: &dyn Protector,
     workdir: &Workdir,
     main: &mut MainScreen,
-) -> bool {
+) -> MainAction {
     // ── Auto-lock idle tracking ─────────────────────────────────────
     // Only track activity when the store is actually unlocked.
     if main.unlocked.is_some() {
@@ -222,22 +241,14 @@ pub fn render_main(
     // Non-blocking: checks if KeePassXC has exited and spawns the target.
     tick_switch(workdir, main);
 
-    // ── Refresh KeePassXC running status (throttled to 1 Hz) ─────────
-    // The /proc scan behind is_running() is expensive — refresh it on
-    // the same ~1s cadence as the auto-lock countdown repaint.
+    // ── Refresh KeePassXC running status (throttled to ~5 s) ─────────
+    // The /proc scan behind is_running() is expensive — keep it on a slow
+    // cadence. The auto-lock countdown still repaints at 1 Hz above, but the
+    // scan itself only runs every few seconds; critical transitions call
+    // `refresh_status` directly for immediate freshness.
     let now = std::time::Instant::now();
-    if now.duration_since(main.last_cache_refresh).as_millis() >= 900 {
-        main.last_cache_refresh = now;
-        if main.unlocked.is_some() {
-            main.cached_keepassxc_running = main
-                .keepassxc_path
-                .as_deref()
-                .and_then(keepassxc::is_running)
-                .is_some();
-        }
-        // `store.kdbx` may be deleted externally (e.g. by a reset or manual
-        // cleanup); a missing store means we must fall back to Initialize.
-        main.store_missing = !workdir.store_path().is_file();
+    if now.duration_since(main.last_cache_refresh).as_millis() >= 5000 {
+        main.refresh_status(workdir);
     }
 
     // ── Render all sections in order ─────────────────────────────────
@@ -296,10 +307,23 @@ pub fn render_main(
     // ── Confirmation dialogs (conditional) ──────────────────────────
     crate::app::confirm::render_confirm_remove(ui, workdir, main);
     crate::app::confirm::render_confirm_switch(ui, workdir, main);
-    crate::app::confirm::render_confirm_reset(ui, protector, workdir, main);
+    // Returns `true` when the user completed "Reset all" — the store and
+    // protector key are gone, so this MainScreen must be abandoned.
+    let reset = crate::app::confirm::render_confirm_reset(ui, protector, workdir, main);
 
     // ── Notification bar at the very bottom ─────────────────────────
     render_screen_notifications(ui, &mut main.notifications);
+
+    // ── Reset all completed: transition to Initialize immediately ───
+    // Do NOT keep this screen alive — it would briefly render an
+    // "unlocked-stale" Main (orange auth, pre-opened Add dialog) until the
+    // slow store-missing poll noticed the deletions and switched screens.
+    if reset {
+        main.unlocked = None;
+        main.switch_phase = SwitchPhase::Idle;
+        main.notifications.clear();
+        return MainAction::Reset;
+    }
 
     // ── Handle lock (manual button or auto-lock timeout) ────────────
     if main.lock_requested {
@@ -316,8 +340,8 @@ pub fn render_main(
         main.switch_phase = SwitchPhase::Idle;
         main.notifications.clear();
 
-        return true; // Signal: transition to Locked screen.
+        return MainAction::Lock;
     }
 
-    false
+    MainAction::None
 }

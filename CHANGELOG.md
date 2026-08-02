@@ -26,8 +26,14 @@
 - High CPU usage: macOS code-signing validity queries throttled to once per minute on the Locked screen
 - High CPU usage: TPM slot scan on the Initialize screen runs at most once per screen entry
 - Build warning: unused `std::fs` import in `post_build.rs` on Linux (now macOS-gated)
+- High CPU usage (Linux): `keepassxc::is_running()` now reuses a cached `sysinfo::System`
+  (processes-only refresh — no `new_all()` flood, no per-call process-table drop churn)
+- Performance: passive KeePassXC-status + `store.kdbx` existence polling reduced from ~1 s to
+  ~5 s on the Main screen
 
 ### Changed
+- Documented residual idle CPU on Linux/Wayland: upstream winit/eframe `wl_display` read-spin
+  (mitigation: run with `WINIT_UNIX_BACKEND=x11`)
 - UI reorganization: KeePassXC actions moved to KeePassXC section
 - Linux autostart: `.desktop` uses `--autostart` instead of `--open`
 - Autostart auto-unregister when all entries deleted
