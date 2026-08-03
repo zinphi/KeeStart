@@ -6,7 +6,6 @@
 //! no additional environment checks are needed.
 
 /// Windows environment is verified by the protector capability probe.
-#[must_use]
 pub fn check_windows_environment() -> Result<(), String> {
     Ok(())
 }

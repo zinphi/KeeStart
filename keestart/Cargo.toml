@@ -29,6 +29,9 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 [target."cfg(all(unix, not(target_os = \"macos\")))".dependencies]
 rpassword = "7.3"
 
+[target."cfg(windows)".build-dependencies]
+winres = "0.1.12"
+
 [package.metadata.bundle]
 name = "keestart"
 identifier = "org.keestart.keestart"

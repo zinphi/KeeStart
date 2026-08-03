@@ -10,6 +10,10 @@
 //!   then exits. Invoked by autostart with `--open` and no other arguments.
 
 #![forbid(unsafe_code)]
+// Windows GUI subsystem: don't open a console window when launched from the
+// Start Menu / Explorer. The --open login path logs to `login.log` (stderr
+// has no console here, which is fine — it is meant to be quiet at login).
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use std::fs::File;
 use std::io::Write as _;
@@ -184,6 +188,26 @@ fn run_login_open() {
             std::process::exit(1);
         }
     };
+
+    // Defense-in-depth: the store is HMAC-integrity-protected and only the GUI
+    // (which validates absolute paths) writes it, but re-validate here so a
+    // tampered/legacy store can never make us pass a relative path to spawn.
+    if !entry.main_db_path.is_absolute() {
+        log(
+            &workdir,
+            "keestart --open: active entry main-DB path is not absolute — refusing to spawn",
+        );
+        std::process::exit(1);
+    }
+    if let Some(keyfile) = &entry.keyfile_path {
+        if !keyfile.is_absolute() {
+            log(
+                &workdir,
+                "keestart --open: active entry keyfile path is not absolute — refusing to spawn",
+            );
+            std::process::exit(1);
+        }
+    }
 
     // ── Step 7: Resolve KeePassXC path from store settings ───────
     let keepassxc_path = match store.keepassxc_path() {

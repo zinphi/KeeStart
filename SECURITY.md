@@ -11,8 +11,8 @@ Do **not** open a public issue for security vulnerabilities.
 
 ## Supported Versions
 
-| Version | Supported |
-|---------|-----------|
+| Version         | Supported            |
+| --------------- | -------------------- |
 | 0.1.x (current) | ✅ Active development |
 
 ## Threat Model
@@ -38,3 +38,20 @@ KeeStart protects the **master secret** that encrypts the private credential sto
 - **No network, telemetry, or IPC** — KeeStart never opens network connections, never phones home, and communicates with KeePassXC only via stdin
 - **Minimal dependencies** — Carefully audited crate set with `cargo audit` and `cargo deny` in CI
 - **Tamper-evident store** — `store.kdbx` uses KDBX4's HMAC integrity protection; any modification makes it fail to open
+
+## Dependency tooling note (accepted advisories)
+
+The following `cargo audit` advisories are intentionally ignored in `.cargo/audit.toml`
+with a documented rationale. They are **build-time-only or maintenance** issues that are
+**not reachable at KeeStart's runtime** — KeeStart takes no XML input and these crates
+come only from the Linux GUI stack:
+
+- `RUSTSEC-2026-0194` / `RUSTSEC-2026-0195` (`quick-xml`) — reachable only via
+  `wayland-scanner` (build-time proc-macro) parsing static, vendored Wayland protocol XML.
+  Fixed in `quick-xml >= 0.41.0`, but `wayland-scanner` 0.31.x still pins 0.39.
+- `RUSTSEC-2026-0192` (`ttf-parser`) — unmaintained but zero-unsafe, no known
+  vulnerability; used only for Wayland client-side window decorations.
+
+**Tracking:** once `wayland-scanner` (via `winit`/`smithay-client-toolkit`) or `zbus_xml`
+adopt `quick-xml >= 0.41.0`, run `cargo update` and remove these ignores — they should
+then be stale and fail the audit.

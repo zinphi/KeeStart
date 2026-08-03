@@ -1,0 +1,25 @@
+# cargo-audit configuration.
+#
+# The two ignorances below are intentionally narrow and documented: they cover
+# build-time-only / maintenance advisories that are NOT reachable at KeeStart's
+# runtime. Re-evaluate (and remove) them once the upstream toolchain adopts the
+# fixed versions — see the tracking note in SECURITY.md.
+
+[advisories]
+ignore = [
+    # quick-xml: quadratic-time duplicate-attribute check (DoS).
+    # Reachable only via `wayland-scanner` (a build-time proc-macro) parsing
+    # static, vendored Wayland protocol XML. No runtime/attacker-controlled XML
+    # input exists in KeeStart. Fixed in quick-xml >= 0.41.0, but wayland-scanner
+    # 0.31.x still pins 0.39 — not yet adoptable upstream.
+    "RUSTSEC-2026-0194",
+
+    # quick-xml: unbounded namespace-declaration allocation (DoS).
+    # Same build-time-only, static-XML rationale as RUSTSEC-2026-0194.
+    "RUSTSEC-2026-0195",
+
+    # ttf-parser: unmaintained (no known vulnerability).
+    # no_std, zero-unsafe, zero-dependency; used only for Wayland client-side
+    # window decorations via `sctk-adwaita`. No maintained drop-in replacement.
+    "RUSTSEC-2026-0192",
+]

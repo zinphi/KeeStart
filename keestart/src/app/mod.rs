@@ -380,29 +380,43 @@ impl eframe::App for App {
         if self.tpm_work_pending {
             self.tpm_work_pending = false;
             self.execute_tpm_work();
+            // Clear any stale focus before the Working screen gives way to
+            // Main/Fatal — the same accesskit-safety as the next_screen path.
+            ui.memory_mut(|mem| mem.stop_text_input());
             ui.ctx().request_repaint();
             return;
         }
+
+        let protector_ref = self.protector.as_ref();
 
         // ── Auto-focus PIN fields when entering Locked or Initialize ──
         // This flag is set when the screen transitions to Locked or
         // Initialize, and cleared after requesting focus on the first
         // frame. Using a stable egui Id ensures the focus persists
         // across frames.
+        //
+        // The PIN field only exists on Linux (TPM2+PIN); Windows Hello and
+        // macOS use an OS-provided prompt, so those screens render no PIN
+        // field. Requesting focus on a non-existent widget leaves a dangling
+        // focus ID that makes accesskit panic ("Focused ID is not in the node
+        // list"). Only request focus when the field will actually be rendered.
         if self.pin_focus_requested {
             self.pin_focus_requested = false;
-            match &self.screen {
-                Screen::Locked { .. } => {
-                    ui.memory_mut(|mem| mem.request_focus(egui::Id::new("locked_pin")));
+            let is_pin =
+                protector_ref.auth_prompt_kind() == keestart_core::protector::AuthPromptKind::Pin;
+            if is_pin {
+                match &self.screen {
+                    Screen::Locked { .. } => {
+                        ui.memory_mut(|mem| mem.request_focus(egui::Id::new("locked_pin")));
+                    }
+                    Screen::Initialize => {
+                        ui.memory_mut(|mem| mem.request_focus(egui::Id::new("init_pin")));
+                    }
+                    _ => {}
                 }
-                Screen::Initialize => {
-                    ui.memory_mut(|mem| mem.request_focus(egui::Id::new("init_pin")));
-                }
-                _ => {}
             }
         }
 
-        let protector_ref = self.protector.as_ref();
         let workdir_ref = self.workdir.as_ref();
         // Clone the cached lockout so the render closure can both read it
         // (for the tooltip) and mutate `self.cached_lockout` (on auth failure)
@@ -705,6 +719,13 @@ impl eframe::App for App {
 
                 self.notifications.append(&mut notify_items);
                 if let Some(next) = next_screen {
+                    // Clearing focus on a screen transition is required: the
+                    // previously-focused widget (e.g. the Lock button) is
+                    // removed from the tree, and a stale focus ID that is no
+                    // longer in the node list makes accesskit panic ("Focused
+                    // ID is not in the node list"). The next screen then
+                    // re-requests focus on its own input (PIN field on Linux).
+                    ui.memory_mut(|mem| mem.stop_text_input());
                     if matches!(&next, Screen::Initialize) {
                         self.init_phase = 0;
                         self.pin_buf.clear();

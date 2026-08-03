@@ -14,6 +14,42 @@
 - Setup/uninstall scripts for Linux, macOS, Windows
 
 ### Fixed
+- Windows autostart now launches the headless `--open` login launcher (not the full GUI),
+  matching the macOS LaunchAgent and the documented architecture
+- `KEESTART_HOME` override is now honored only in tests, never in the production path
+  (removes a local-process store-redirection vector)
+- Linux autostart `.desktop` `Exec=` path is now quoted per the XDG spec (spaces in the
+  binary path are handled correctly)
+- Add/Modify entry forms now require an absolute main-DB path; `--open` re-validates the
+  main-DB and keyfile paths are absolute before spawning (defense-in-depth)
+- `cargo audit` cleared: bumped `event-listener` 5.4.1 → 5.4.2 (RUSTSEC-2026-0221); added
+  documented ignores for the two Linux-only build-time Wayland advisories
+  (`quick-xml` RUSTSEC-2026-0194/0195, `ttf-parser` RUSTSEC-2026-0192) in `.cargo/audit.toml`
+- `cargo deny` license check: added BSL-1.0, OFL-1.1, Ubuntu-font-1.0, CC0-1.0, MPL-2.0 to
+  the allowlist (GUI-stack licenses)
+- Bumped `keepass` 0.13.17 → 0.13.20 (direct dependency; kept latest — all direct deps now
+  current per `cargo outdated`)
+- Windows: embedded the KeeStart logo into the `.exe` via `winres` (build.rs) so the icon
+  shows in Explorer, the taskbar, Alt-Tab, and the Start Menu
+- Windows: the binary now uses the GUI subsystem (`#![windows_subsystem = "windows"]`), so
+  launching it from the Start Menu / Explorer no longer opens a console window
+- Windows: install script now creates a per-user Start Menu `KeeStart.lnk` shortcut;
+  uninstall removes it
+- Windows install setup/uninstall scripts: fixed UTF-8 encoding errors that caused PowerShell
+  parse failures on non-UTF-8 code pages
+- Windows install script: `cargo build` now runs via `cmd /c` so its normal stderr progress
+  output isn't wrapped as PowerShell `NativeCommandError` records (no more misleading red
+  errors); build success is checked via `$LASTEXITCODE`
+- Windows setup script: Windows Hello detection now checks the per-user NGC credential store
+  (`HKCU:\Software\Microsoft\NGC`) instead of unreliable WinBio hardware / PassportForWork
+  policy keys, so it no longer wrongly warns when Hello is enrolled
+- Fixed Windows Hello / macOS crash when transitioning to the Locked screen (pressing
+  "Lock") and on other screen transitions: the auto-focus on the PIN field is now only
+  requested when the PIN field is actually rendered (Linux TPM), and focus is cleared on
+  every screen transition (including the TPM Working → Main path) — this prevents
+  accesskit's "Focused ID is not in the node list" panic
+- Clippy warnings: removed redundant `#[must_use]`; wired Windows env check through the
+  per-platform function; documented the `check_environment` public API as prepared for future use
 - Zombie process detection for close flow
 - Performance: throttled expensive scans to ~1 Hz
 - Error screen crash from TPM lockout polling

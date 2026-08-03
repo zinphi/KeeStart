@@ -47,16 +47,20 @@ pub struct Workdir {
 impl Workdir {
     /// Resolve (but do not create) the working directory.
     ///
-    /// Honors `KEESTART_HOME` as a test-only override; otherwise resolves the
-    /// standard per-OS, non-roaming data directory (e.g.
+    /// Resolves the standard per-OS, non-roaming data directory (e.g.
     /// `%LOCALAPPDATA%\KeeStart` on Windows, `~/.local/share/keestart` on
     /// Linux, `~/Library/Application Support/KeeStart` on macOS).
     ///
+    /// The `KEESTART_HOME` override is intentionally NOT honored here: it is
+    /// a test-only mechanism, and honoring an environment variable in the
+    /// production path would let a local process redirect where the private
+    /// store is read/written. Tests use [`Self::resolve_with_override`] directly.
+    ///
     /// # Errors
     /// Returns [`WorkdirError::Unresolvable`] if no data directory can be
-    /// determined for this platform/user (and no override is set).
+    /// determined for this platform/user.
     pub fn resolve() -> Result<Self, WorkdirError> {
-        Self::resolve_with_override(std::env::var_os(HOME_OVERRIDE_VAR))
+        Self::resolve_with_override(None)
     }
 
     /// Same as [`Self::resolve`] but with the override value passed in

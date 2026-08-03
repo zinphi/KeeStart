@@ -260,6 +260,9 @@ fn submit_add_form(
         return Err("main database path is required".to_string());
     }
     let main_db_path = PathBuf::from(main_db_path_str);
+    if !main_db_path.is_absolute() {
+        return Err("main database path must be absolute".to_string());
+    }
     let keyfile_trimmed = form.keyfile_path.trim();
     let keyfile_path = (!keyfile_trimmed.is_empty()).then(|| PathBuf::from(keyfile_trimmed));
     let password = SecretString::from(form.password.clone());
@@ -458,6 +461,9 @@ fn submit_modify_form(
         return Err("main database path is required".to_string());
     }
     let main_db_path = PathBuf::from(main_db_path_str);
+    if !main_db_path.is_absolute() {
+        return Err("main database path must be absolute".to_string());
+    }
     let keyfile_trimmed = form.keyfile_path.trim();
     let keyfile_path = (!keyfile_trimmed.is_empty()).then(|| PathBuf::from(keyfile_trimmed));
 

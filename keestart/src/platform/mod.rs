@@ -25,6 +25,10 @@ pub mod windows;
 ///
 /// # Errors
 /// Returns a description of what's missing and how to fix it.
+///
+/// Currently only wired into the protector startup path on Linux; the
+/// macOS and Windows paths are prepared for future use.
+#[allow(dead_code)]
 pub fn check_environment() -> Result<(), String> {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "windows")))]
     {
@@ -36,6 +40,6 @@ pub fn check_environment() -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        Ok(()) // Windows Hello is always available if enrolled.
+        windows::check_windows_environment()
     }
 }

@@ -16,6 +16,12 @@ allow = [
     "BSD-3-Clause",
     "ISC",
     "Zlib",
+    # GUI display stack (egui/eframe fonts, clipboard, wgpu shader parsing).
+    "BSL-1.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "CC0-1.0",
+    "MPL-2.0",
 ]
 
 [bans]

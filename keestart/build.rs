@@ -53,6 +53,40 @@ fn main() {
 
     // ── Windows .ico ─────────────────────────────────────────────────
     gen_ico(&manifest_dir, &img);
+    embed_windows_icon(&manifest_dir);
+}
+
+/// Embed the generated `KeeStartLogo.ico` into the Windows executable's
+/// resources so the app shows the KeeStart logo in Explorer, the taskbar,
+/// Alt-Tab, and anywhere the exe's icon is used. No-op on non-Windows.
+///
+/// Uses `winres` (which invokes the MSVC `rc.exe` resource compiler — already
+/// available because the project builds with the MSVC toolchain on Windows).
+fn embed_windows_icon(manifest_dir: &std::path::Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let ico = manifest_dir.join("KeeStartLogo.ico");
+        if !ico.is_file() {
+            // Non-fatal: the app still builds; it just keeps the default icon.
+            println!(
+                "cargo:warning=build.rs: {} not found — skipping icon embed",
+                ico.display()
+            );
+            return;
+        }
+        let mut res = winres::WindowsResource::new();
+        res.set_icon(&ico.to_string_lossy())
+            .set("ProductName", "KeeStart")
+            .set("FileDescription", "KeeStart - passwordless KeePassXC login");
+        if let Err(e) = res.compile() {
+            // Non-fatal: a resource-compiler failure shouldn't break the build.
+            println!("cargo:warning=build.rs: failed to embed Windows icon: {e}");
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = manifest_dir;
+    }
 }
 
 /// Generate `KeeStartLogo.icns` from the source RGBA image.

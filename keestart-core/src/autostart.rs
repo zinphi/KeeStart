@@ -64,7 +64,9 @@ mod platform {
             .create_subkey(RUN_KEY_PATH)
             .map_err(|e| AutostartError::Backend(e.to_string()))?;
         // Quoted so a path containing spaces is launched as a single argument.
-        let command = format!("\"{}\"", exe_path.display());
+        // `--open` launches the headless login launcher (not the full GUI),
+        // matching the macOS LaunchAgent and the `--open` dataflow in ARCHITECTURE.md.
+        let command = format!("\"{}\" --open", exe_path.display());
         // Write the command string under the KeeStart value name.
         key.set_value(RUN_VALUE_NAME, &command)
             .map_err(|e| AutostartError::Backend(e.to_string()))?;
@@ -174,6 +176,16 @@ mod platform {
         Ok(dirs.config_dir().join("autostart").join("keestart.desktop"))
     }
 
+    /// Quote a single argument for the XDG desktop-entry `Exec=` field.
+    ///
+    /// Per the desktop-entry spec, arguments containing whitespace must be
+    /// wrapped in double quotes (with `\"` and `\\` escaped). The `--autostart`
+    /// flag is appended separately and never needs quoting.
+    fn quote_desktop_arg(arg: &str) -> String {
+        let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    }
+
     /// Write an XDG Autostart `.desktop` file that launches `keestart` at login.
     pub(super) fn register(exe_path: &Path) -> Result<(), AutostartError> {
         // Resolve and ensure the autostart directory exists.
@@ -182,6 +194,8 @@ mod platform {
             std::fs::create_dir_all(parent)?;
         }
         // Build a minimal desktop entry file with icon reference.
+        // The Exec path is quoted (per the XDG desktop-entry spec) so a binary
+        // path containing spaces is parsed as a single argument.
         let contents = format!(
             "[Desktop Entry]\n\
 Type=Application\n\
@@ -189,7 +203,7 @@ Name=KeeStart\n\
 Icon=keestart\n\
 Exec={} --autostart\n\
 X-GNOME-Autostart-enabled=true\n",
-            exe_path.display(),
+            quote_desktop_arg(&exe_path.display().to_string()),
         );
         // Write the desktop entry file to disk.
         std::fs::write(path, contents)?;
