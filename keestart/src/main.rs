@@ -1,13 +1,16 @@
 //! `keestart`: the combined GUI/management application AND login launcher.
 //!
-//! Single binary with two modes:
+//! Single binary with three modes:
 //! - **Normal mode** (no args): egui/eframe GUI. The only mode that writes
 //!   the working directory (see ARCHITECTURE.md's Architecture section). Manages
 //!   main-DB entries, the active entry, autostart, and reset.
-//! - **`--open` mode**: GUI-less login launcher (replaces the former
-//!   `keestart-open` binary). Unwraps the sealed secret, opens the private
-//!   store, resolves the active entry, spawns ONE `keepassxc` process,
-//!   then exits. Invoked by autostart with `--open` and no other arguments.
+//! - **`--autostart` mode**: full GUI; on successful unlock, spawns ONE
+//!   `keepassxc` process and exits. This is the universal auto-open mode used
+//!   by autostart on all platforms — the window stays on top so the unlock
+//!   prompt is never missed among other login windows.
+//! - **`--open` mode**: non-interactive CLI login launcher (for manual/scripted
+//!   use). Unwraps the sealed secret, opens the private store, resolves the
+//!   active entry, spawns ONE `keepassxc` process, then exits.
 
 #![forbid(unsafe_code)]
 // Windows GUI subsystem: don't open a console window when launched from the
@@ -35,20 +38,20 @@ mod macos_cert;
 /// Application entry point.
 ///
 /// Dispatches between three modes based on CLI arguments:
-/// - `--open` flag → `run_login_open()` (headless, macOS/Windows only)
-/// - `--autostart` flag → full GUI, exits after PIN → spawn KeePassXC (Linux)
+/// - `--open` flag → `run_login_open()` (non-interactive CLI login launcher)
+/// - `--autostart` flag → full GUI, exits after unlock → spawn KeePassXC (all platforms)
 /// - No flag → `eframe::run_native()` (GUI, normal management mode)
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
-    // ── Dispatch: --open mode (headless, macOS/Windows) ──────────────
+    // ── Dispatch: --open mode (non-interactive CLI) ──────────────────
     if args.iter().any(|a| a == "--open") {
         protector::ensure_ready(&args);
         run_login_open();
         std::process::exit(0);
     }
 
-    // ── Autostart mode: GUI with auto-spawn on unlock (Linux) ────────
+    // ── Autostart mode: GUI with auto-spawn on unlock (all platforms) ─
     let autostart_mode = args.iter().any(|a| a == "--autostart");
 
     // ── GUI mode ─────────────────────────────────────────────────────
@@ -61,11 +64,17 @@ fn main() -> eframe::Result<()> {
     let icon = load_app_icon();
 
     // ── Launch the egui/eframe GUI window ────────────────────────────
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size([560.0, 420.0])
+        .with_min_inner_size([480.0, 360.0])
+        .with_icon(icon);
+    // In autostart mode the window stays on top so the user always sees the
+    // Locked screen and can't miss the unlock prompt among other login windows.
+    if autostart_mode {
+        viewport = viewport.with_always_on_top();
+    }
     let native_options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([560.0, 420.0])
-            .with_min_inner_size([480.0, 360.0])
-            .with_icon(icon),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(

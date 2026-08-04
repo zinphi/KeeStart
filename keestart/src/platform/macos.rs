@@ -5,7 +5,6 @@
 //! availability). This module provides a thin no-op wrapper.
 
 /// macOS environment is verified by `ensure_ready()` upstream.
-#[must_use]
 pub fn check_macos_environment() -> Result<(), String> {
     Ok(())
 }

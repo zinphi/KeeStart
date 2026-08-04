@@ -2,9 +2,9 @@
 //!
 //! Autostart status is always queried LIVE from the OS, never cached in the
 //! private store (see ARCHITECTURE.md's Working directory & data model). Registers
-//! `keestart-open` to run at login with NO arguments (the login path passes
-//! no CLI args to reduce tamper surface — this module only decides WHERE and
-//! HOW the OS launches the binary, not what arguments it receives).
+//! `keestart --autostart` to run at login — the GUI auto-open mode that shows
+//! the Locked screen (window stays on top) and spawns KeePassXC on unlock.
+//! This module only decides WHERE and HOW the OS launches the binary.
 
 use std::path::Path;
 
@@ -72,9 +72,10 @@ mod platform {
             .create_subkey(RUN_KEY_PATH)
             .map_err(|e| AutostartError::Backend(e.to_string()))?;
         // Quoted so a path containing spaces is launched as a single argument.
-        // `--open` launches the headless login launcher (not the full GUI),
-        // matching the macOS LaunchAgent and the `--open` dataflow in ARCHITECTURE.md.
-        let command = format!("\"{}\" --open", exe_path.display());
+        // `--autostart` launches the GUI auto-open mode (the window stays on
+        // top so the unlock prompt is always visible) — the universal auto-open
+        // mode on all platforms.
+        let command = format!("\"{}\" --autostart", exe_path.display());
         // Write the command string under the KeeStart value name.
         key.set_value(RUN_VALUE_NAME, &command)
             .map_err(|e| AutostartError::Backend(e.to_string()))?;
@@ -154,7 +155,7 @@ mod platform {
             .join(format!("{LABEL}.plist")))
     }
 
-    /// Write a LaunchAgent plist that runs `keestart --open` at login.
+    /// Write a LaunchAgent plist that runs `keestart --autostart` at login.
     pub(super) fn register(exe_path: &Path) -> Result<(), AutostartError> {
         // Resolve and ensure the LaunchAgents directory exists.
         let path = plist_path()?;
@@ -172,7 +173,7 @@ mod platform {
     <key>ProgramArguments</key>\n\
     <array>\n\
         <string>{}</string>\n\
-        <string>--open</string>\n\
+        <string>--autostart</string>\n\
     </array>\n\
     <key>RunAtLoad</key>\n\
     <true/>\n\

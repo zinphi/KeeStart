@@ -37,6 +37,10 @@
   KeeStart runs at login without the delayed-startup treatment (and deregisters it cleanly)
 - Windows/macOS: the Locked screen now auto-focuses the Authenticate button, so the user
   can press Enter to trigger Windows Hello / Touch ID
+- `--autostart` is now the universal auto-open login launcher on all platforms (Windows,
+  macOS, Linux): the GUI Locked screen appears in an always-on-top window so the unlock
+  prompt is never missed among other login windows; `--open` remains as the non-interactive
+  CLI login launcher
 - Enabling autostart now shows an info notification advising the user to disable KeePassXC's
   own autostart to avoid a collision at login
 - Windows: install script now creates a per-user Start Menu `KeeStart.lnk` shortcut;
@@ -54,8 +58,13 @@
   requested when the PIN field is actually rendered (Linux TPM), and focus is cleared on
   every screen transition (including the TPM Working → Main path) — this prevents
   accesskit's "Focused ID is not in the node list" panic
-- Clippy warnings: removed redundant `#[must_use]`; wired Windows env check through the
-  per-platform function; documented the `check_environment` public API as prepared for future use
+- Clippy warnings: removed redundant `#[must_use]` from the platform env-check functions
+  (Windows, macOS); wired Windows env check through the per-platform function; documented
+  the `check_environment` public API as prepared for future use
+- CI: updated `cargo-deny-action` to `@v2` (its older `@v1` bundled an SPDX parser that
+  didn't recognize `Ubuntu-font-1.0`, failing the license check on Linux CI)
+- CI: fixed flaky `keepassxc` tests that checked `is_running` immediately after spawning a
+  process — added a `wait_for_running` poll helper so the process table has time to catch up
 - Zombie process detection for close flow
 - Performance: throttled expensive scans to ~1 Hz
 - Error screen crash from TPM lockout polling

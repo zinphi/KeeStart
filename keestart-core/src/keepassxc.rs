@@ -749,11 +749,28 @@ mod tests {
         )
     }
 
+    /// Poll `is_running` until the freshly-spawned process shows up in the
+    /// process table (or a timeout elapses). On slow CI machines the process
+    /// may not be visible immediately after `spawn()`, which made these tests
+    /// flaky.
+    fn wait_for_running(exe_path: &std::path::Path) -> Option<Pid> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(pid) = is_running(exe_path) {
+                return Some(pid);
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     #[test]
     fn is_running_detects_a_running_process_by_exe_path() {
         let (mut child, _tmp, exe_path) = spawn_long_lived_process();
 
-        let pid = is_running(&exe_path).expect("process should be detected as running");
+        let pid = wait_for_running(&exe_path).expect("process should be detected as running");
         assert_eq!(pid.as_u32(), child.id());
 
         let _ = child.kill();
@@ -773,7 +790,7 @@ mod tests {
     #[test]
     fn graceful_terminate_succeeds_via_sigterm() {
         let (mut child, _tmp, exe_path) = spawn_long_lived_process();
-        let pid = is_running(&exe_path).expect("process should be running");
+        let pid = wait_for_running(&exe_path).expect("process should be running");
 
         let exited = graceful_terminate(pid, std::time::Duration::from_secs(5));
         assert!(
@@ -788,7 +805,7 @@ mod tests {
     #[test]
     fn graceful_terminate_times_out_for_a_windowless_console_process() {
         let (mut child, _tmp, exe_path) = spawn_long_lived_process();
-        let pid = is_running(&exe_path).expect("process should be running");
+        let pid = wait_for_running(&exe_path).expect("process should be running");
 
         // A console-only process (no top-level window) can never receive
         // WM_CLOSE, so this must fail closed (time out) rather than
