@@ -66,7 +66,7 @@ pub fn render_autostart_checkbox(ui: &mut egui::Ui, main: &mut MainScreen) {
                         if registered {
                             main.notifications.push(Notification {
                                 kind: NotificationKind::Info(
-                                    "Tip: disable KeePassXC's own 'Start KeePassXC at login' \
+                                    "Tip: disable KeePassXC's own 'Start KeePassXC at login'\n\
                                      to avoid a collision with KeeStart's auto-open"
                                         .to_string(),
                                 ),
