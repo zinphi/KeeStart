@@ -373,9 +373,15 @@ pub fn is_running_by_pid(pid: Pid) -> bool {
 fn same_executable(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
-        // Strip the \\?\ prefix and compare case-insensitively.
+        // Canonicalize both paths first: this resolves short (8.3) names,
+        // the \\?\ extended-length prefix, and any other normalization the
+        // OS applies, so a process's reported exe path matches the path we
+        // stored even when one side uses a short name (common on CI runners
+        // with long temp paths). Fall back to the raw path if canonicalize
+        // fails (e.g. the process exited between enumeration and compare).
         fn normalize(path: &Path) -> String {
-            let raw = path.to_string_lossy();
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+            let raw = canonical.to_string_lossy();
             let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
             stripped.to_ascii_lowercase()
         }
@@ -804,8 +810,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn graceful_terminate_times_out_for_a_windowless_console_process() {
-        let (mut child, _tmp, exe_path) = spawn_long_lived_process();
-        let pid = wait_for_running(&exe_path).expect("process should be running");
+        let (mut child, _tmp, _exe_path) = spawn_long_lived_process();
+        // This test exercises `graceful_terminate`, not `is_running`, so use
+        // the child's own PID directly — no dependency on exe-path matching.
+        let pid = Pid::from_u32(child.id());
 
         // A console-only process (no top-level window) can never receive
         // WM_CLOSE, so this must fail closed (time out) rather than
