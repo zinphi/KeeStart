@@ -164,6 +164,8 @@ pub enum NotificationKind {
     Closing,
     /// A green status message.
     Success(String),
+    /// A blue informational message.
+    Info(String),
     /// A red error message.
     Error(String),
 }
@@ -199,6 +201,9 @@ pub fn render_notifications(ui: &mut egui::Ui, notifications: &mut Vec<Notificat
                 }
                 NotificationKind::Success(msg) => {
                     ui.colored_label(COLOR_SUCCESS, msg);
+                }
+                NotificationKind::Info(msg) => {
+                    ui.colored_label(COLOR_INFO, msg);
                 }
                 NotificationKind::Error(msg) => {
                     ui.colored_label(COLOR_ERROR, msg);

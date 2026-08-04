@@ -33,6 +33,12 @@
   shows in Explorer, the taskbar, Alt-Tab, and the Start Menu
 - Windows: the binary now uses the GUI subsystem (`#![windows_subsystem = "windows"]`), so
   launching it from the Start Menu / Explorer no longer opens a console window
+- Windows: autostart now writes the `StartupApproved` entry as "enabled, immediate", so
+  KeeStart runs at login without the delayed-startup treatment (and deregisters it cleanly)
+- Windows/macOS: the Locked screen now auto-focuses the Authenticate button, so the user
+  can press Enter to trigger Windows Hello / Touch ID
+- Enabling autostart now shows an info notification advising the user to disable KeePassXC's
+  own autostart to avoid a collision at login
 - Windows: install script now creates a per-user Start Menu `KeeStart.lnk` shortcut;
   uninstall removes it
 - Windows install setup/uninstall scripts: fixed UTF-8 encoding errors that caused PowerShell

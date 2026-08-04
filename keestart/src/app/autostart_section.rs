@@ -60,6 +60,19 @@ pub fn render_autostart_checkbox(ui: &mut egui::Ui, main: &mut MainScreen) {
                             kind: NotificationKind::Success(msg.to_string()),
                             created_at: std::time::Instant::now(),
                         });
+                        // If autostart was just enabled, advise the user to disable
+                        // KeePassXC's own autostart so the two don't collide at login
+                        // (both would try to open the same database).
+                        if registered {
+                            main.notifications.push(Notification {
+                                kind: NotificationKind::Info(
+                                    "Tip: disable KeePassXC's own 'Start KeePassXC at login' \
+                                     to avoid a collision with KeeStart's auto-open"
+                                        .to_string(),
+                                ),
+                                created_at: std::time::Instant::now(),
+                            });
+                        }
                     }
                     Err(e) => {
                         main.notifications.push(Notification {

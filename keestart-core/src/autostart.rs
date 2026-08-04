@@ -50,11 +50,19 @@ pub fn is_registered() -> Result<bool, AutostartError> {
 mod platform {
     use super::AutostartError;
     use std::path::Path;
-    use winreg::enums::KEY_SET_VALUE;
-    use winreg::HKCU;
+    use winreg::enums::{RegType, KEY_SET_VALUE};
+    use winreg::{RegValue, HKCU};
 
     const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     const RUN_VALUE_NAME: &str = "KeeStart";
+    // Controls whether a Run-key entry is run immediately or delayed at login.
+    // `Run`-key entries are governed by the per-entry binary blob in this key.
+    const STARTUP_APPROVED_KEY_PATH: &str =
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+    // Byte 0 of the StartupApproved blob: 0x00 = enabled (immediate), 0x01 = disabled,
+    // 0x02 = enabled (delayed). We write 0x00 so KeeStart runs at login without the
+    // Windows "delayed startup" treatment.
+    const STARTUP_APPROVED_ENABLED_IMMEDIATE: u8 = 0x00;
 
     /// Write a string value to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
     /// The path is quoted so spaces in the binary path are handled correctly.
@@ -69,6 +77,26 @@ mod platform {
         let command = format!("\"{}\" --open", exe_path.display());
         // Write the command string under the KeeStart value name.
         key.set_value(RUN_VALUE_NAME, &command)
+            .map_err(|e| AutostartError::Backend(e.to_string()))?;
+
+        // Mark the entry as "enabled, immediate" in the StartupApproved list so
+        // Windows runs it at login without the delayed-startup treatment. This
+        // also overrides any previous "delayed"/"disabled" state the user may
+        // have set via Task Manager's Startup tab.
+        let (approved_key, _) = HKCU
+            .create_subkey(STARTUP_APPROVED_KEY_PATH)
+            .map_err(|e| AutostartError::Backend(e.to_string()))?;
+        // 12-byte blob: byte 0 = status flag, bytes 1..11 = padding/NTFS timestamp.
+        let mut blob = vec![0u8; 12];
+        blob[0] = STARTUP_APPROVED_ENABLED_IMMEDIATE;
+        approved_key
+            .set_raw_value(
+                RUN_VALUE_NAME,
+                &RegValue {
+                    bytes: std::borrow::Cow::Owned(blob),
+                    vtype: RegType::REG_BINARY,
+                },
+            )
             .map_err(|e| AutostartError::Backend(e.to_string()))?;
         Ok(())
     }
@@ -85,7 +113,16 @@ mod platform {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()), // Already gone.
             Err(e) => Err(AutostartError::Backend(e.to_string())),
+        }?;
+
+        // Also remove the StartupApproved entry so no stale "delayed"/"disabled"
+        // state lingers after we've unregistered.
+        if let Ok(approved_key) =
+            HKCU.open_subkey_with_flags(STARTUP_APPROVED_KEY_PATH, KEY_SET_VALUE)
+        {
+            let _ = approved_key.delete_value(RUN_VALUE_NAME);
         }
+        Ok(())
     }
 
     /// Check if the registry value exists under the Run key.

@@ -131,6 +131,9 @@ pub struct App {
     active_slot_base: Option<u32>,
     /// Whether to auto-focus the PIN field on the Locked screen on the next frame.
     pin_focus_requested: bool,
+    /// Whether to auto-focus the Authenticate button on the Locked screen on the
+    /// next frame (Windows Hello / macOS, where there is no PIN field).
+    authenticate_focus_requested: bool,
 }
 
 pub enum Screen {
@@ -198,6 +201,7 @@ impl App {
                     pending_delete_slot: None,
                     active_slot_base: None,
                     pin_focus_requested: false,
+                    authenticate_focus_requested: false,
                 }
             }
         };
@@ -267,6 +271,7 @@ impl App {
             pending_delete_slot: None,
             active_slot_base: None,
             pin_focus_requested,
+            authenticate_focus_requested: false,
         }
     }
 }
@@ -404,16 +409,21 @@ impl eframe::App for App {
             self.pin_focus_requested = false;
             let is_pin =
                 protector_ref.auth_prompt_kind() == keestart_core::protector::AuthPromptKind::Pin;
-            if is_pin {
-                match &self.screen {
-                    Screen::Locked { .. } => {
-                        ui.memory_mut(|mem| mem.request_focus(egui::Id::new("locked_pin")));
-                    }
-                    Screen::Initialize => {
-                        ui.memory_mut(|mem| mem.request_focus(egui::Id::new("init_pin")));
-                    }
-                    _ => {}
+            match &self.screen {
+                Screen::Locked { .. } if is_pin => {
+                    ui.memory_mut(|mem| mem.request_focus(egui::Id::new("locked_pin")));
                 }
+                // Windows Hello / macOS (OS-provided prompt): focus the
+                // Authenticate button so the user can press Enter to unlock.
+                // The actual focus is requested when the button is rendered
+                // (via `authenticate_focus_requested`), so no custom ID is needed.
+                Screen::Locked { .. } => {
+                    self.authenticate_focus_requested = true;
+                }
+                Screen::Initialize => {
+                    ui.memory_mut(|mem| mem.request_focus(egui::Id::new("init_pin")));
+                }
+                _ => {}
             }
         }
 
@@ -500,9 +510,16 @@ impl eframe::App for App {
                                 }
                             }
                             ui.add_space(8.0);
-                            if ui.button("Authenticate")
-                                .on_hover_text("Unlock the private store (Touch ID / Windows Hello / TPM PIN).")
-                                .clicked()
+                            let authenticate_btn = ui
+                                .button("Authenticate")
+                                .on_hover_text("Unlock the private store (Touch ID / Windows Hello / TPM PIN).");
+                            // Focus the Authenticate button on Windows/macOS so the
+                            // user can press Enter to unlock.
+                            if self.authenticate_focus_requested {
+                                self.authenticate_focus_requested = false;
+                                authenticate_btn.request_focus();
+                            }
+                            if authenticate_btn.clicked()
                                 || (is_pin && enter_pressed && !self.pin_buf.trim().is_empty())
                             {
                                 protector_ref.set_pin(secrecy::SecretString::from(self.pin_buf.clone()));
