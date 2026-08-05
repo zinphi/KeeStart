@@ -33,7 +33,10 @@ rpassword = "7.3"
 winres = "0.1.12"
 
 [package.metadata.bundle]
-name = "keestart"
+# The .app bundle's display name (shown in Applications/Finder). The internal
+# executable stays `keestart` — Cargo names it after [[bin]] and scripts/PATH
+# reference it — only the bundle itself is capitalized.
+name = "KeeStart"
 identifier = "org.keestart.keestart"
 icon = ["KeeStartLogo.icns", "KeeStartLogo.ico", "KeeStartLogo.png"]
 # Xcode project is copied into the .app by post_build.rs via ditto.

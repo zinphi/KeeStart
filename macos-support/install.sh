@@ -19,7 +19,7 @@ echo ""
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-APP_NAME="keestart.app"
+APP_NAME="KeeStart.app"
 INSTALL_DIR="$HOME/Applications"
 INSTALL_PATH="$INSTALL_DIR/$APP_NAME"
 
@@ -39,9 +39,9 @@ cargo build --release 2>&1 | tail -5 | tee -a "$LOGFILE"
 cargo post build --package keestart 2>&1 | tail -5 | tee -a "$LOGFILE" || true
 
 # Find the .app bundle
-BUNDLE_PATH=$(find "$PROJECT_DIR/target/release" -name "keestart.app" -type d 2>/dev/null | head -1)
+BUNDLE_PATH=$(find "$PROJECT_DIR/target/release" -name "KeeStart.app" -type d 2>/dev/null | head -1)
 if [[ -z "$BUNDLE_PATH" ]]; then
-    err "Could not find keestart.app in target/release"
+    err "Could not find KeeStart.app in target/release"
     exit 1
 fi
 ok "App bundle found at $BUNDLE_PATH"

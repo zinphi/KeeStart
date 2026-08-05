@@ -1,10 +1,31 @@
 # Changelog
 
+## [0.8.3] — 2026-08-05
+
+### Added
+- **`keestart --uninstall` CLI mode**: performs the same full hardware reset as the
+  GUI's "Reset all" — deregister autostart, delete the hardware-backed Protector key
+  (Linux TPM persistent handles / macOS Secure Enclave keychain item / Windows Hello
+  credential), and remove the private store files
+- All three **uninstall scripts** now invoke `keestart --uninstall` BEFORE removing the
+  binary/app, so no stale TPM/SEP/Hello hardware keys are left behind
+- macOS uninstall script now locates `KeeStart.app` in **either** `/Applications`
+  (Finder's default) or `~/Applications` (install.sh's location)
+
+### Changed
+- **macOS bundle renamed to `KeeStart.app`** — the display name in Applications/Finder
+  is now correctly capitalized, while the internal executable stays `keestart`
+- **GitHub Actions Node 24**: `actions/checkout@v5`, `actions/upload-artifact@v6`,
+  `softprops/action-gh-release@v3`, and `cargo audit`/`cargo deny` via
+  `taiki-e/install-action` — no more Node-20 deprecation warnings
+- `deny.toml`: added `allow-wildcard-paths = true` so the path-only workspace
+  dependency (`keestart-core`) doesn't trip the wildcard ban
+
 ## [0.8.0] — 2026-08-05
 
 ### Added
 - **GitHub Actions release workflow** (`.github/workflows/release.yml`): tag-triggered
-  (`v*`) 3-OS matrix that builds single-file artifacts — macOS unsigned `keestart.app`,
+  (`v*`) 3-OS matrix that builds single-file artifacts — macOS unsigned `KeeStart.app`,
   Windows `keestart.exe`, Linux binary + install helper — and publishes them to the
   GitHub Release
 - **Autostart self-heal** (`keestart-core::autostart`): `status(exe_path)` and

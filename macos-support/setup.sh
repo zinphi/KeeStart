@@ -85,5 +85,5 @@ echo "━━━━━━━━━━━━━━━━━━━━━━━━�
 echo "  Setup complete."
 echo ""
 echo "  cargo build --release               – compile optimized release binary"
-echo "  cargo post build --package keestart – compile (release) + bundle + sign → keestart.app"
+echo "  cargo post build --package keestart – compile (release) + bundle + sign → KeeStart.app"
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"

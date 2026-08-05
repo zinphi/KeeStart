@@ -58,7 +58,7 @@ jobs:
 
       - name: Ad-hoc sign macOS .app (Gatekeeper right-click→Open)
         if: runner.os == 'macOS'
-        run: codesign -s - target/release/bundle/osx/keestart.app
+        run: codesign -s - target/release/bundle/osx/KeeStart.app
 
       # Each Package step writes the produced archive's name to a file; the
       # Finalize step (always runs) exposes it as a single step output.
@@ -73,7 +73,9 @@ jobs:
           DIR="KeeStart-${VERSION}"
           mkdir -p "$DIR"
           if [ "$RUNNER_OS" = "macOS" ]; then
-            cp -R target/release/bundle/osx/keestart.app "$DIR/"
+            cp -R target/release/bundle/osx/KeeStart.app "$DIR/"
+            cp macos-support/uninstall.sh "$DIR/"
+            chmod +x "$DIR/uninstall.sh"
           else
             cp target/release/keestart "$DIR/"
             cp keestart/KeeStartLogo.png "$DIR/"

@@ -23,6 +23,16 @@ WORKDIR="$HOME/.local/share/keestart"
 AUTOSTART_FILE="$HOME/.config/autostart/keestart.desktop"
 SHARE_DIR="$HOME/.local/share"
 
+# Step 0: Run keestart --uninstall BEFORE removing the binary so it can delete
+# the TPM persistent handles and the private store. Best-effort — if the binary
+# is already gone or fails, the file cleanup below still runs.
+if [[ -x "$INSTALL_PATH" ]]; then
+    log "Running keestart --uninstall (TPM key + private store reset) …"
+    "$INSTALL_PATH" --uninstall || warn "keestart --uninstall reported errors (continuing)"
+else
+    log "Installed binary not found — skipping hardware key reset (leftover TPM handles may remain)"
+fi
+
 # Step 1: Remove autostart entry
 if [[ -f "$AUTOSTART_FILE" ]]; then
     rm -f "$AUTOSTART_FILE"

@@ -20,6 +20,20 @@ $InstallDir = "$env:LOCALAPPDATA\Programs\keestart"
 $InstallPath = "$InstallDir\keestart.exe"
 $WorkDir = "$env:LOCALAPPDATA\KeeStart"
 
+# Step 0: Run keestart.exe --uninstall BEFORE removing the binary so it can
+# delete the Windows Hello credential and the private store. Best-effort — if
+# the exe is already gone or fails, the file cleanup below still runs.
+Step "Running keestart.exe --uninstall (Windows Hello key + private store reset) ..."
+if (Test-Path $InstallPath) {
+    & $InstallPath --uninstall
+    if ($LASTEXITCODE -ne 0) {
+        Warn "keestart.exe --uninstall reported errors (continuing)"
+    }
+}
+else {
+    Warn "Installed exe not found - skipping hardware key reset (leftover Windows Hello credential may remain)"
+}
+
 # Step 1: Remove autostart registry entry
 Step "Removing autostart entry ..."
 $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"

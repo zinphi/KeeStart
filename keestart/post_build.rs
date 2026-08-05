@@ -84,7 +84,7 @@ fn macos_post_build(manifest_dir: &Path) -> Result<(), String> {
         .join("release")
         .join("bundle")
         .join("osx")
-        .join("keestart.app");
+        .join("KeeStart.app");
     if !app_dir.is_dir() {
         return Err(format!("App bundle not found at {}", app_dir.display()));
     }

@@ -645,7 +645,7 @@ Phase 7 – Packaging & signing
   - **DONE** (all platforms): `.github/workflows/release.yml` builds single-file artifacts
     on tag push (`v*`) with `contents: write` (needed for release creation + generated
     notes):
-      - macOS: unsigned `keestart.app` (ad-hoc signed for Gatekeeper right-click→Open) +
+      - macOS: unsigned `KeeStart.app` (ad-hoc signed for Gatekeeper right-click→Open) +
         `uninstall.sh`
       - Windows: `keestart.exe` + `install.ps1` + `uninstall.ps1`
       - Linux: `keestart` binary + `install.sh` + `uninstall.sh` + `setup-caps.sh`

@@ -44,7 +44,7 @@ Both paths require the platform prerequisites below (TPM/SEP, KeePassXC).
 
 | Platform | Artifact | Run / install it |
 |----------|----------|--------|
-| macOS | `KeeStart-macOS-<ver>.tar.gz` → `keestart.app` + `uninstall.sh` | Drag `keestart.app` to `~/Applications`, first launch: right-click → **Open** once, then sign in to Xcode so the app can self-sign. Remove later with the bundled `uninstall.sh` |
+| macOS | `KeeStart-macOS-<ver>.tar.gz` → `KeeStart.app` + `uninstall.sh` | Drag `KeeStart.app` to `~/Applications`, first launch: right-click → **Open** once, then sign in to Xcode so the app can self-sign. Remove later with the bundled `uninstall.sh` |
 | Windows | `KeeStart-Windows-<ver>.zip` → `keestart.exe` + `install.ps1` + `uninstall.ps1` | Unzip anywhere; run `install.ps1` (installs without compiling, adds PATH + Start Menu shortcut) — this also makes `keestart` available to your shell, which Windows Hello needs. Remove with `uninstall.ps1` |
 | Linux | `KeeStart-Linux-<ver>.tar.gz` → `keestart` + `install.sh` + `uninstall.sh` + `setup-caps.sh` | Extract; run `./install.sh` (installs without compiling, desktop integration + setcap) or run `./keestart` directly. Remove with `uninstall.sh` |
 
@@ -110,8 +110,8 @@ If you move the binary/app to a new location, KeeStart **self-heals its autostar
 - A free Apple Developer account is sufficient (no paid membership needed)
 - Re-run `./macos-support/setup.sh` after signing in
 
-**"keestart.app is damaged" (Gatekeeper)**
-- Right-click the app → **Open** once, or run `xattr -dr com.apple.quarantine /path/to/keestart.app` to clear the quarantine attribute
+**"KeeStart.app is damaged" (Gatekeeper)**
+- Right-click the app → **Open** once, or run `xattr -dr com.apple.quarantine /path/to/KeeStart.app` to clear the quarantine attribute
 - The bundled `.app` is unsigned on purpose: it detects your Apple Development identity and self-signs on first launch (after you sign in to Xcode once), so it only looks unsigned before that first run
 
 **Touch ID not responding**

@@ -56,6 +56,19 @@ fn main() -> eframe::Result<()> {
         std::process::exit(0);
     }
 
+    // ── Dispatch: --uninstall mode (full hardware + data reset) ──────
+    // Used by the per-platform uninstall scripts BEFORE they remove the
+    // binary. Performs the same cleanup as the GUI's "Reset all":
+    // deregister autostart, delete the hardware-backed Protector key
+    // (TPM handle / Secure Enclave key / Windows Hello credential), and
+    // remove the private store files. Has to run from the still-present
+    // binary, which is why the scripts invoke it first.
+    if args.iter().any(|a| a == "--uninstall") {
+        protector::ensure_ready(&args);
+        run_uninstall();
+        std::process::exit(0);
+    }
+
     // ── Autostart mode: GUI with auto-spawn on unlock (all platforms) ─
     let autostart_mode = args.iter().any(|a| a == "--autostart");
 
@@ -315,6 +328,55 @@ fn run_login_open() {
             std::process::exit(1);
         }
     }
+}
+
+/// Perform a full uninstall-side reset (invoked by the per-platform uninstall
+/// scripts BEFORE they remove the binary): deregister autostart, delete the
+/// hardware-backed Protector key (TPM handle / Secure Enclave key / Windows
+/// Hello credential), and remove the private store files.
+///
+/// Mirrors the GUI's "Reset all" path so uninstalling leaves no stale
+/// hardware keys behind. All steps are best-effort — errors are logged to
+/// stderr but never block the uninstall (and the exit code stays 0 so the
+/// script continues to remove the binary).
+fn run_uninstall() {
+    let workdir = match Workdir::resolve() {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("keestart --uninstall: could not resolve working directory: {e}");
+            return;
+        }
+    };
+    let protector = protector::make_protector();
+
+    // Deregister autostart.
+    if let Err(e) = keestart_core::autostart::deregister() {
+        eprintln!("keestart --uninstall: autostart deregister failed: {e}");
+    } else {
+        eprintln!("keestart --uninstall: autostart deregistered");
+    }
+
+    // Delete the hardware-backed Protector key (TPM/SEP/Hello credential).
+    if let Err(e) = protector.delete(keestart_core::protector::KEY_ID) {
+        eprintln!("keestart --uninstall: protector key deletion failed: {e}");
+    } else {
+        eprintln!("keestart --uninstall: hardware protector key deleted");
+    }
+
+    // Remove the private store files (best-effort).
+    for p in [workdir.store_path(), workdir.sealed_blob_path()] {
+        match std::fs::remove_file(&p) {
+            Ok(()) => eprintln!("keestart --uninstall: removed {}", p.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("keestart --uninstall: already absent {}", p.display());
+            }
+            Err(e) => eprintln!(
+                "keestart --uninstall: could not remove {}: {e}",
+                p.display()
+            ),
+        }
+    }
+    eprintln!("keestart --uninstall: reset complete");
 }
 
 /// Self-heal the OS autostart entry so it points at the current executable.

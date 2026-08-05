@@ -851,7 +851,7 @@ pub fn reexec_into_app(app: &Path, args: &[String]) -> ! {
 ///
 /// Resolution order:
 /// 1. Walk up from `current_exe()` looking for a `Contents/` ancestor
-/// 2. Fallback: look for `keestart.app` next to the executable
+/// 2. Fallback: look for `KeeStart.app` next to the executable
 pub fn find_app_bundle() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
 
@@ -866,7 +866,7 @@ pub fn find_app_bundle() -> Option<PathBuf> {
 
     // Fallback: look for .app next to the exe (e.g. when running bare binary).
     let exe_dir = exe.parent()?;
-    let candidate = exe_dir.join("keestart.app");
+    let candidate = exe_dir.join("KeeStart.app");
     if candidate.is_dir() {
         return Some(candidate);
     }
@@ -900,8 +900,8 @@ pub fn reroute_to_signed_app_if_available() {
         return;
     }
 
-    // Look for keestart.app next to the bare binary's directory.
-    let app = exe.parent().unwrap_or(Path::new(".")).join("keestart.app");
+    // Look for KeeStart.app next to the bare binary's directory.
+    let app = exe.parent().unwrap_or(Path::new(".")).join("KeeStart.app");
     let app_binary = app.join("Contents/MacOS/keestart");
     if !app_binary.is_file() {
         return;
@@ -916,12 +916,12 @@ pub fn reroute_to_signed_app_if_available() {
         .unwrap_or(false);
 
     if has_entitlement {
-        eprintln!("keestart: auto-rerouting to signed keestart.app");
+        eprintln!("keestart: auto-rerouting to signed KeeStart.app");
         // exec() replaces the current process — only returns on error.
         let err = Command::new(&app_binary)
             .args(std::env::args().skip(1))
             .exec();
-        eprintln!("keestart: could not exec keestart.app: {err}");
+        eprintln!("keestart: could not exec KeeStart.app: {err}");
         std::process::exit(1);
     }
     // No signed app bundle found — proceed with the current binary (session-only).
