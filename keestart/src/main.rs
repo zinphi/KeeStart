@@ -47,6 +47,11 @@ fn main() -> eframe::Result<()> {
     // ── Dispatch: --open mode (non-interactive CLI) ──────────────────
     if args.iter().any(|a| a == "--open") {
         protector::ensure_ready(&args);
+        // Self-heal: if the OS autostart entry still points at an old
+        // location (the app was moved, or macOS re-exec'd into a signed
+        // .app), re-register so login works. No GUI here — result is
+        // logged to login.log by the open flow.
+        reroute_autostart();
         run_login_open();
         std::process::exit(0);
     }
@@ -59,6 +64,14 @@ fn main() -> eframe::Result<()> {
     // On macOS: certificate verification + auto-renew + re-exec into
     // signed .app bundle if needed. Must run on main thread (exec()).
     protector::ensure_ready(&args);
+
+    // Self-heal: keep the OS autostart entry pointing at the current
+    // executable. Runs after signing/reroute so the stored path is the
+    // final (signed .app) path. If the entry was repaired, set a one-shot
+    // env var that App::new() turns into a notification.
+    if reroute_autostart() {
+        std::env::set_var("KEESTART_AUTOSTART_HEALED", "1");
+    }
 
     // ── Load icon from embedded PNG (all platforms) ──────────────────
     let icon = load_app_icon();
@@ -302,6 +315,21 @@ fn run_login_open() {
             std::process::exit(1);
         }
     }
+}
+
+/// Self-heal the OS autostart entry so it points at the current executable.
+///
+/// Returns `true` if a stale entry was found at another path and re-registered
+/// here. No-op (returns `false`) when autostart is not registered or already
+/// points at the current binary.
+fn reroute_autostart() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    matches!(
+        keestart_core::autostart::auto_reroute(&exe),
+        Ok(keestart_core::autostart::RerouteOutcome::ReRegistered)
+    )
 }
 
 /// Append a timestamped line to stderr AND `<workdir>/login.log`.

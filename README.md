@@ -33,7 +33,26 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full architecture and security de
 
 ## Getting Started
 
-### Workflow Overview
+There are two first-class ways to get KeeStart:
+
+1. **Use a prebuilt artifact** (easiest) — download a single file from the latest [GitHub Release](https://github.com/zinphi/KeeStart/releases) and run it from anywhere in your user space. No Rust toolchain needed.
+2. **Build from source** (full control) — compile on your machine and install via the per-platform scripts.
+
+Both paths require the platform prerequisites below (TPM/SEP, KeePassXC).
+
+### Option A: Prebuilt artifacts
+
+| Platform | Artifact | Run / install it |
+|----------|----------|--------|
+| macOS | `KeeStart-macOS-<ver>.tar.gz` → `keestart.app` + `uninstall.sh` | Drag `keestart.app` to `~/Applications`, first launch: right-click → **Open** once, then sign in to Xcode so the app can self-sign. Remove later with the bundled `uninstall.sh` |
+| Windows | `KeeStart-Windows-<ver>.zip` → `keestart.exe` + `install.ps1` + `uninstall.ps1` | Unzip anywhere; run `install.ps1` (installs without compiling, adds PATH + Start Menu shortcut) or run `keestart.exe` directly. Remove with `uninstall.ps1` |
+| Linux | `KeeStart-Linux-<ver>.tar.gz` → `keestart` + `install.sh` + `uninstall.sh` + `setup-caps.sh` | Extract; run `./install.sh` (installs without compiling, desktop integration + setcap) or run `./keestart` directly. Remove with `uninstall.sh` |
+
+On macOS the `.app` is **unsigned** in the artifact: on first launch the app itself detects your Apple Development identity, creates a provisioning profile, and codesigns its own bundle — no signing secrets in CI, and a single artifact works for any user. (Your macOS app will show "unidentified developer" on first run — right-click → **Open** once to allow it.)
+
+On Linux, TPM access requires a one-time `sudo setcap cap_dac_override=ep /path/to/keestart` (the app surfaces this instruction on the Refused screen if it's missing).
+
+### Option B: Build from source
 
 All three platforms follow the same build pipeline. Each step builds on the previous one:
 
@@ -41,10 +60,10 @@ All three platforms follow the same build pipeline. Each step builds on the prev
 |------|---------|------|------|
 | 1. Setup | `./*-support/setup.{sh,ps1}` | Once, first time | Checks TPM/SEP/Hello, installs system deps, finds KeePassXC |
 | 2. Build | `cargo build --release` | Every code change | Compiles optimized binary, embeds logo, generates platform icons |
-| 3. Post-build | `cargo post build --package keestart` | macOS: required | Bundles + signs .app (macOS); sets TPM capability on build output (Linux) |
+| 3. Post-build | `cargo post build --package keestart` | macOS: required | Bundles unsigned .app (macOS); sets TPM capability on build output (Linux) |
 | 4. Install | `./*-support/install.{sh,ps1}` | Recommended for daily use | Copies to PATH, desktop icon + .desktop/launcher, production setcap |
 
-Steps 1-2 are required on all platforms. Step 3 is **required on macOS** (creates the .app bundle for code signing), **optional on Linux** (dev convenience for TPM access). Step 4 is recommended for a permanent installation.
+Steps 1-2 are required on all platforms. Step 3 is **required on macOS** (creates the unsigned `.app` bundle; the app self-signs on first launch), **optional on Linux** (dev convenience for TPM access). Step 4 is recommended for a permanent installation.
 
 ### Platform-Specific Requirements
 
@@ -52,7 +71,11 @@ Steps 1-2 are required on all platforms. Step 3 is **required on macOS** (create
 **macOS:** Secure Enclave (all modern Macs), KeePassXC, Xcode (for signing)
 **Windows:** Windows Hello (enrolled PIN/biometric), KeePassXC, Rust toolchain, Visual Studio Build Tools
 
-After installation, run `keestart` from your terminal (or `keestart.exe` on Windows) and follow the GUI to add your first database.
+After installation or artifact download, run `keestart` from your terminal (or `keestart.exe` on Windows) and follow the GUI to add your first database.
+
+### Moving KeeStart after setup
+
+If you move the binary/app to a new location, KeeStart **self-heals its autostart entry** on next launch: the OS login entry is re-registered at the new path automatically. You'll see a one-shot notification when this happens.
 
 ## Troubleshooting
 

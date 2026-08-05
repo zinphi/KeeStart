@@ -130,16 +130,21 @@ pub fn ensure_ready(args: &[String]) {
 // ---------------------------------------------------------------------------
 
 /// Check whether code signing was performed during this launch.
-/// Returns a one-shot notification message, or `None`.
+/// Returns a one-shot notification message including the injected Team ID,
+/// or `None`.
 #[must_use]
 pub fn take_signing_status() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
+        let team_id = crate::macos_cert::take_signing_team_id();
+        let team_suffix = team_id.map_or_else(String::new, |id| format!(" (Team ID: {id})"));
         if crate::macos_cert::take_signing_initial() {
-            return Some("Initial code signing performed successfully".to_string());
+            return Some(format!(
+                "Initial code signing performed successfully{team_suffix}"
+            ));
         }
         if crate::macos_cert::take_signing_performed() {
-            return Some("Code signing was renewed".to_string());
+            return Some(format!("Code signing was renewed{team_suffix}"));
         }
         None
     }
@@ -185,6 +190,23 @@ pub fn profile_remaining_secs_only() -> Option<u64> {
     }
     #[cfg(not(target_os = "macos"))]
     {
+        None
+    }
+}
+
+/// Check whether the autostart self-heal ran during this launch and
+/// re-registered the OS autostart entry. Returns a one-shot notification
+/// message, or `None`.
+#[must_use]
+pub fn take_autostart_heal_status() -> Option<String> {
+    if std::env::var_os("KEESTART_AUTOSTART_HEALED").is_some() {
+        std::env::remove_var("KEESTART_AUTOSTART_HEALED");
+        Some(
+            "Auto-open was updated to the current app location because \
+             the app was moved or the signed bundle path changed."
+                .to_string(),
+        )
+    } else {
         None
     }
 }

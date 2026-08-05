@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.8.0] — 2026-08-05
+
+### Added
+- **GitHub Actions release workflow** (`.github/workflows/release.yml`): tag-triggered
+  (`v*`) 3-OS matrix that builds single-file artifacts — macOS unsigned `keestart.app`,
+  Windows `keestart.exe`, Linux binary + install helper — and publishes them to the
+  GitHub Release
+- **Autostart self-heal** (`keestart-core::autostart`): `status(exe_path)` and
+  `auto_reroute(exe_path)` compare the OS autostart entry's stored binary path against
+  `current_exe()`; stale entries are re-registered on next launch after the app is moved.
+  The GUI shows a one-shot notification; `--open` logs it to `login.log`
+- **macOS runtime Team-ID injection**: `macos_cert.rs::inject_team_id` substitutes the
+  runtime user's own Team ID into the bundled pbxproj before xcodebuild, so a single
+  distributed unsigned `.app` self-signs with each user's Apple Development identity on
+  first launch
+- Autostart checkbox is now seeded from path-aware status (reflects reality after a move)
+
+### Changed
+- `post_build.rs` no longer looks up a Team ID or injects it into the bundled Xcode
+  project — it just assembles the unsigned `.app` and copies the `KeeStartSign` project
+  in. Signing now happens entirely at runtime (`macos_cert.rs::sign_or_renew`)
+- **CI slimming**: added `Swatinem/rust-cache`; dropped the redundant debug+release
+  `cargo build` steps (clippy + test already compile the debug profile); replaced
+  `cargo install cargo-deny` with a prebuilt binary via `taiki-e/install-action` — much
+  lower per-push compile cost with the same checks
+- Linux Refused screen now shows the exact `sudo setcap` command with the real binary
+  path (from `current_exe()`) instead of a `/path/to/keestart` placeholder
+- New `linux-support/setup-caps.sh` helper: single-sudo-prompt setcap for artifact users;
+  included in the Linux release tarball
+- `release.yml` no longer carries an unused `artifact_name` matrix field
+
 ## [0.1.0] — Unreleased
 
 ### Added

@@ -2059,7 +2059,7 @@ dependencies = [
 
 [[package]]
 name = "keestart"
-version = "0.1.0"
+version = "0.8.0"
 dependencies = [
  "eframe",
  "egui",
@@ -2077,7 +2077,7 @@ dependencies = [
 
 [[package]]
 name = "keestart-core"
-version = "0.1.0"
+version = "0.8.0"
 dependencies = [
  "aes-gcm",
  "core-foundation 0.10.1",

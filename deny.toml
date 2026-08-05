@@ -27,6 +27,10 @@ allow = [
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Allow path-only (no version) dependencies for workspace-internal crates,
+# which Cargo resolves purely by path and which would otherwise trip
+# `wildcards = "deny"` (we deliberately source the version from the manifest).
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

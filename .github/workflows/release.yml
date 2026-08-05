@@ -1,0 +1,103 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset_name: KeeStart-Linux
+            ext: tar.gz
+          - os: macos-latest
+            asset_name: KeeStart-macOS
+            ext: tar.gz
+          - os: windows-latest
+            asset_name: KeeStart-Windows
+            ext: zip
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux dependencies (TPM libraries)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libtss2-dev pkg-config
+
+      - name: Install cargo-post + cargo-bundle (macOS bundling)
+        if: runner.os == 'macOS'
+        run: |
+          cargo install cargo-post --locked
+          cargo install cargo-bundle --locked
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Bundle macOS .app (unsigned)
+        if: runner.os == 'macOS'
+        run: cargo post build --package keestart
+
+      - name: Ad-hoc sign macOS .app (Gatekeeper right-click→Open)
+        if: runner.os == 'macOS'
+        run: codesign -s - target/release/bundle/osx/keestart.app
+
+      - name: Package (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          DIR="KeeStart-${VERSION}"
+          mkdir -p "$DIR"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            cp -R target/release/bundle/osx/keestart.app "$DIR/"
+            cp macos-support/uninstall.sh "$DIR/"
+            chmod +x "$DIR/uninstall.sh"
+          else
+            cp target/release/keestart "$DIR/"
+            cp keestart/KeeStartLogo.png "$DIR/"
+            cp linux-support/install.sh "$DIR/"
+            cp linux-support/setup-caps.sh "$DIR/"
+            cp linux-support/uninstall.sh "$DIR/"
+            chmod +x "$DIR/install.sh" "$DIR/setup-caps.sh" "$DIR/uninstall.sh"
+          fi
+          tar -czf "${{ matrix.asset_name }}-${VERSION}.${{ matrix.ext }}" "$DIR"
+          echo "PACKAGE=${{ matrix.asset_name }}-${VERSION}.${{ matrix.ext }}" >> "$GITHUB_ENV"
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME -replace '^v',''
+          $dir = "KeeStart-$version"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item target/release/keestart.exe "$dir/"
+          Copy-Item windows-support/install.ps1 "$dir/"
+          Copy-Item windows-support/uninstall.ps1 "$dir/"
+          Compress-Archive -Path "$dir" -DestinationPath "${{ matrix.asset_name }}-$version.zip"
+          echo "PACKAGE=${{ matrix.asset_name }}-$version.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: ${{ matrix.asset_name }}
+          path: ${{ env.PACKAGE }}
+
+      - name: Publish release asset
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.PACKAGE }}
+          generate_release_notes: true

@@ -2,8 +2,11 @@
 resolver = "2"
 members = ["keestart-core", "keestart"]
 
+[workspace.dependencies]
+keestart-core = { path = "keestart-core" }
+
 [workspace.package]
-version = "0.1.0"
+version = "0.8.0"
 edition = "2021"
 license = "MIT"
 authors = ["KeeStart contributors"]

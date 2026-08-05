@@ -26,6 +26,7 @@ const PROFILE_DIRS: &[&str] = &[
 const SIGNING_ERROR_ENV: &str = "KEESTART_SIGNING_ERROR";
 const SIGNING_PERFORMED_ENV: &str = "KEESTART_SIGNING_PERFORMED";
 const SIGNING_INITIAL_ENV: &str = "KEESTART_SIGNING_INITIAL";
+const SIGNING_TEAM_ID_ENV: &str = "KEESTART_SIGNING_TEAM_ID";
 
 /// Append a message to the signing error log, visible in the GUI's Refused
 /// screen. Also logs to stderr for terminal debugging.
@@ -70,6 +71,17 @@ pub fn take_signing_initial() -> bool {
         std::env::remove_var(SIGNING_INITIAL_ENV);
     }
     initial
+}
+
+/// Read and clear the Team ID that was injected during the signing/renewal.
+/// Set by `sign_or_renew` just before re-exec (env vars survive `exec()`),
+/// so the newly-launched process can include it in the signing notification.
+pub fn take_signing_team_id() -> Option<String> {
+    let val = std::env::var(SIGNING_TEAM_ID_ENV).ok();
+    if val.is_some() {
+        std::env::remove_var(SIGNING_TEAM_ID_ENV);
+    }
+    val
 }
 
 /// Get the certificate remaining validity in seconds.
@@ -351,6 +363,25 @@ fn find_team_id(identity: &str) -> Option<String> {
     None
 }
 
+/// Replace `__TEAM_ID_PLACEHOLDER__` in the bundled Xcode project's pbxproj
+/// with the runtime user's actual Team ID.
+///
+/// For a distributed `.app` (assembled in CI), the pbxproj still holds the
+/// placeholder marker because CI has no signing identity. This substitution
+/// runs at runtime so xcodebuild uses the end user's own development team when
+/// generating the provisioning profile. Idempotent for local dev builds where
+/// the value is already real.
+fn inject_team_id(xcodeproj: &Path, team_id: &str) -> Result<(), String> {
+    let pbxproj = xcodeproj.join("project.pbxproj");
+    let content = std::fs::read_to_string(&pbxproj).map_err(|e| format!("read pbxproj: {e}"))?;
+    if !content.contains("__TEAM_ID_PLACEHOLDER__") {
+        return Ok(()); // Already injected (local dev build).
+    }
+    let content = content.replace("__TEAM_ID_PLACEHOLDER__", team_id);
+    std::fs::write(&pbxproj, content).map_err(|e| format!("write pbxproj: {e}"))?;
+    Ok(())
+}
+
 /// Get the certificate's `notAfter` date as `SystemTime`.
 fn cert_expiry(identity: &str) -> Option<SystemTime> {
     let pem_output = Command::new("security")
@@ -451,10 +482,24 @@ pub fn sign_or_renew(app_path: &Path) -> Result<bool, String> {
     //     which creates both a new certificate and a provisioning profile.
     //     When called from the manual "Renew" button, always run xcodebuild
     //     to force a fresh certificate and profile.
-    //     The Team ID was already injected into project.pbxproj by
-    //     post_build.rs before copying the project into the .app bundle.
+    //
+    //     The Team ID in the bundled Xcode project's pbxproj is always the
+    //     RUNTIME user's own Team ID — for a distributed `.app` (built in CI)
+    //     the file still holds the `__TEAM_ID_PLACEHOLDER__` marker, so we
+    //     substitute the runtime identity here. Idempotent for local dev
+    //     builds where post_build used to inject the same value.
     // ------------------------------------------------------------------
     let is_manual_renew = std::env::var("KEESTART_MANUAL_RENEW").is_ok();
+
+    // Inject the runtime user's Team ID into the pbxproj before xcodebuild
+    // so profile generation uses the correct development team. Best-effort
+    // when the identity is already known; the final team_id (step 3) is
+    // re-injected below for the "cert created by xcodebuild" edge case.
+    if let Some(ref tid) = team_id {
+        if let Err(e) = inject_team_id(&xcodeproj, tid) {
+            log_signing_error(&e);
+        }
+    }
 
     // Figure out what needs renewal.  The certificate (1 year) and
     // provisioning profile (7 days) have independent lifetimes.
@@ -566,6 +611,15 @@ pub fn sign_or_renew(app_path: &Path) -> Result<bool, String> {
     };
 
     // ------------------------------------------------------------------
+    // 4.  Re-inject the resolved Team ID into the pbxproj.  Covers the
+    //     case where the identity was freshly created by xcodebuild in
+    //     step 2 (no Team ID was known before).
+    // ------------------------------------------------------------------
+    if let Err(e) = inject_team_id(&xcodeproj, &team_id) {
+        log_signing_error(&e);
+    }
+
+    // ------------------------------------------------------------------
     // 5.  Find the provisioning profile for our bundle ID.
     // ------------------------------------------------------------------
     let profile_path = find_profile_path()
@@ -621,6 +675,10 @@ pub fn sign_or_renew(app_path: &Path) -> Result<bool, String> {
 
     // Clean up the temporary entitlements file.
     let _ = std::fs::remove_file(&ent_path);
+
+    // Record the injected Team ID so the post-re-exec process can include it
+    // in the signing notification. The env var survives `exec()`.
+    std::env::set_var(SIGNING_TEAM_ID_ENV, &team_id);
     Ok(true)
 }
 

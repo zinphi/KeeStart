@@ -19,12 +19,17 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+
+      # Cache cargo registry + target/ between runs. Most repeat CI runs
+      # become near-instant instead of recompiling the whole dependency tree.
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
 
       - name: Install Linux dependencies (TPM libraries)
         if: runner.os == 'Linux'
@@ -35,26 +40,28 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      # Clippy + test compile the full debug profile (including the keestart
+      # GUI binary as a test harness), so no separate `cargo build` is needed.
       - name: Clippy (deny warnings)
         run: cargo clippy --all-targets --all-features -- -D warnings
-
-      - name: Build (debug)
-        run: cargo build
-
-      - name: Build (release)
-        run: cargo build --release
 
       - name: Test
         run: cargo test
 
+      - name: Install cargo-audit
+        # Prebuilt binary via install-action (no source compile), consistent
+        # with the cargo-deny step below. Replaces the deprecated Node-20
+        # rustsec/audit-check action.
+        uses: taiki-e/install-action@cargo-audit
+
       - name: Security audit (cargo audit)
-        uses: rustsec/audit-check@v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo audit
 
       - name: License audit (cargo deny)
-        # cargo-deny-action is a Docker container action (Linux-only); install
-        # cargo-deny directly so the check runs on all three OSes.
-        run: |
-          cargo install cargo-deny --locked
-          cargo deny check bans licenses sources
+        # cargo-deny-action is a Docker container action (Linux-only); use
+        # install-action to fetch a prebuilt cargo-deny binary instead of
+        # compiling it from source on every push.
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: Run cargo deny
+        run: cargo deny check bans licenses sources

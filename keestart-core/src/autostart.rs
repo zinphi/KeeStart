@@ -5,6 +5,12 @@
 //! `keestart --autostart` to run at login — the GUI auto-open mode that shows
 //! the Locked screen (window stays on top) and spawns KeePassXC on unlock.
 //! This module only decides WHERE and HOW the OS launches the binary.
+//!
+//! Autostart is made resilient to the binary's location changing: [`status`]
+//! distinguishes "not registered" from "registered at a different path",
+//! and [`auto_reroute`] re-registers with the current executable path when
+//! the stored entry points elsewhere (e.g. the user moved the binary/app
+//! between launches).
 
 use std::path::Path;
 
@@ -22,7 +28,27 @@ pub enum AutostartError {
     Backend(String),
 }
 
-/// Register `keestart-open` (found at `exe_path`) to launch at login.
+/// The current autostart state relative to a given executable path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutostartStatus {
+    /// No autostart entry exists at all.
+    NotRegistered,
+    /// Autostart is registered and points at the given executable path.
+    RegisteredHere,
+    /// Autostart is registered but points at a different executable path.
+    RegisteredElsewhere,
+}
+
+/// The outcome of a self-healing [`auto_reroute`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RerouteOutcome {
+    /// No change was needed: either not registered, or already registered here.
+    NoChange,
+    /// A stale autostart entry was found at another path and re-registered here.
+    ReRegistered,
+}
+
+/// Register `keestart` (found at `exe_path`) to launch at login.
 ///
 /// # Errors
 /// Returns an error if the per-OS autostart mechanism cannot be written to.
@@ -38,19 +64,45 @@ pub fn deregister() -> Result<(), AutostartError> {
     platform::deregister()
 }
 
-/// Whether `keestart-open` is currently registered to autostart, queried live from the OS.
+/// Query the autostart state relative to `exe_path`, live from the OS.
+///
+/// Distinguishes "not registered" from "registered at a different path" so
+/// callers can detect stale entries after the binary/app has moved.
 ///
 /// # Errors
 /// Returns an error if the per-OS autostart mechanism cannot be queried.
-pub fn is_registered() -> Result<bool, AutostartError> {
-    platform::is_registered()
+pub fn status(exe_path: &Path) -> Result<AutostartStatus, AutostartError> {
+    platform::status(exe_path)
+}
+
+/// Self-heal: if autostart is enabled but points at a path other than
+/// `exe_path`, re-register it at `exe_path`.
+///
+/// This keeps autostart working when the user moves the binary/app, and also
+/// after macOS first-run signing re-execs from a bare binary into the `.app`
+/// bundle (the executable path changes).
+///
+/// Returns [`RerouteOutcome::ReRegistered`] when a stale entry was repaired.
+///
+/// # Errors
+/// Returns an error if a stale entry exists but could not be re-registered.
+pub fn auto_reroute(exe_path: &Path) -> Result<RerouteOutcome, AutostartError> {
+    match platform::status(exe_path)? {
+        AutostartStatus::RegisteredHere | AutostartStatus::NotRegistered => {
+            Ok(RerouteOutcome::NoChange)
+        }
+        AutostartStatus::RegisteredElsewhere => {
+            platform::register(exe_path)?;
+            Ok(RerouteOutcome::ReRegistered)
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use super::AutostartError;
-    use std::path::Path;
-    use winreg::enums::{RegType, KEY_SET_VALUE};
+    use super::{AutostartError, AutostartStatus};
+    use std::path::{Path, PathBuf};
+    use winreg::enums::{RegType, KEY_READ, KEY_SET_VALUE};
     use winreg::{RegValue, HKCU};
 
     const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -126,20 +178,48 @@ mod platform {
         Ok(())
     }
 
-    /// Check if the registry value exists under the Run key.
-    pub(super) fn is_registered() -> Result<bool, AutostartError> {
+    /// Read the stored executable path from the Run key, if any.
+    fn stored_exe_path() -> Option<PathBuf> {
         // If the Run key itself doesn't exist, we're definitely not registered.
-        let Ok(key) = HKCU.open_subkey(RUN_KEY_PATH) else {
-            return Ok(false);
+        let Ok(key) = HKCU.open_subkey_with_flags(RUN_KEY_PATH, KEY_READ) else {
+            return None;
         };
-        // If the value can be read as a string, we're registered.
-        Ok(key.get_value::<String, _>(RUN_VALUE_NAME).is_ok())
+        let Ok(value) = key.get_value::<String, _>(RUN_VALUE_NAME) else {
+            return None;
+        };
+        // The stored value is `"<path>" --autostart`. Extract the quoted path.
+        value
+            .strip_prefix('"')
+            .and_then(|rest| rest.split('"').next())
+            .map(PathBuf::from)
+    }
+
+    /// Compare the stored autostart path against `exe_path`.
+    pub(super) fn status(exe_path: &Path) -> Result<AutostartStatus, AutostartError> {
+        match stored_exe_path() {
+            None => Ok(AutostartStatus::NotRegistered),
+            Some(stored) => {
+                // Normalize both to absolute paths before comparing.
+                let stored_abs = stored.canonicalize().unwrap_or(stored);
+                let exe_abs = exe_path
+                    .canonicalize()
+                    .unwrap_or_else(|_| exe_path.to_path_buf());
+                // Windows paths are case-insensitive.
+                if stored_abs.to_string_lossy().to_ascii_lowercase()
+                    == exe_abs.to_string_lossy().to_ascii_lowercase()
+                {
+                    Ok(AutostartStatus::RegisteredHere)
+                } else {
+                    Ok(AutostartStatus::RegisteredElsewhere)
+                }
+            }
+        }
     }
 }
 
 #[cfg(target_os = "macos")]
 mod platform {
-    use super::AutostartError;
+    use super::{AutostartError, AutostartStatus};
     use std::path::{Path, PathBuf};
 
     const LABEL: &str = "org.keestart.keestart";
@@ -196,15 +276,52 @@ mod platform {
         }
     }
 
-    /// Check if the LaunchAgent plist file exists.
-    pub(super) fn is_registered() -> Result<bool, AutostartError> {
-        Ok(plist_path()?.is_file())
+    /// Read the stored executable path from the plist's ProgramArguments.
+    fn stored_exe_path() -> Option<PathBuf> {
+        let path = plist_path().ok()?;
+        let contents = std::fs::read_to_string(path).ok()?;
+        // The plist looks like:
+        //   <key>Label</key>
+        //   <string>org.keestart.keestart</string>
+        //   <key>ProgramArguments</key>
+        //   <array>
+        //       <string>/abs/path/to/keestart</string>
+        //       <string>--autostart</string>
+        //   </array>
+        // Skip the Label value by anchoring on the ProgramArguments key,
+        // then extract the first <string> that follows it (the binary path).
+        let pa_pos = contents.find("<key>ProgramArguments</key>")?;
+        let rest = &contents[pa_pos..];
+        let marker = "<string>";
+        let start = rest.find(marker)? + marker.len();
+        let end_rest = &rest[start..];
+        let end = end_rest.find("</string>")?;
+        Some(PathBuf::from(&end_rest[..end]))
+    }
+
+    /// Compare the stored autostart path against `exe_path`.
+    pub(super) fn status(exe_path: &Path) -> Result<AutostartStatus, AutostartError> {
+        match stored_exe_path() {
+            None => Ok(AutostartStatus::NotRegistered),
+            Some(stored) => {
+                // Normalize both to absolute paths before comparing.
+                let stored_abs = stored.canonicalize().unwrap_or_else(|_| stored.clone());
+                let exe_abs = exe_path
+                    .canonicalize()
+                    .unwrap_or_else(|_| exe_path.to_path_buf());
+                if stored_abs == exe_abs {
+                    Ok(AutostartStatus::RegisteredHere)
+                } else {
+                    Ok(AutostartStatus::RegisteredElsewhere)
+                }
+            }
+        }
     }
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
 mod platform {
-    use super::AutostartError;
+    use super::{AutostartError, AutostartStatus};
     use std::path::{Path, PathBuf};
 
     /// Build the path to the XDG autostart desktop entry:
@@ -258,9 +375,40 @@ X-GNOME-Autostart-enabled=true\n",
         }
     }
 
-    /// Check if the desktop entry file exists.
-    pub(super) fn is_registered() -> Result<bool, AutostartError> {
-        Ok(desktop_entry_path()?.is_file())
+    /// Read the stored executable path from the desktop entry's `Exec=` line.
+    fn stored_exe_path() -> Option<PathBuf> {
+        let path = desktop_entry_path().ok()?;
+        let contents = std::fs::read_to_string(path).ok()?;
+        let line = contents.lines().find(|l| l.starts_with("Exec="))?;
+        let value = &line["Exec=".len()..];
+        // The value is `"/path/to/keestart" --autostart`. Extract the quoted
+        // (or unquoted, if no spaces) binary path.
+        if let Some(rest) = value.strip_prefix('"') {
+            Some(PathBuf::from(rest.split('"').next()?.replace("\\\"", "\"")))
+        } else {
+            // Unquoted: path ends at the first space (start of --autostart).
+            let path_str = value.split_whitespace().next()?;
+            Some(PathBuf::from(path_str))
+        }
+    }
+
+    /// Compare the stored autostart path against `exe_path`.
+    pub(super) fn status(exe_path: &Path) -> Result<AutostartStatus, AutostartError> {
+        match stored_exe_path() {
+            None => Ok(AutostartStatus::NotRegistered),
+            Some(stored) => {
+                // Normalize both to absolute paths before comparing.
+                let stored_abs = stored.canonicalize().unwrap_or(stored);
+                let exe_abs = exe_path
+                    .canonicalize()
+                    .unwrap_or_else(|_| exe_path.to_path_buf());
+                if stored_abs == exe_abs {
+                    Ok(AutostartStatus::RegisteredHere)
+                } else {
+                    Ok(AutostartStatus::RegisteredElsewhere)
+                }
+            }
+        }
     }
 }
 
@@ -278,14 +426,46 @@ mod tests {
 
         // Start from a clean slate in case a previous run left state behind.
         deregister().expect("clean deregister");
-        assert!(!is_registered().expect("query before register"));
+        assert_eq!(
+            status(&exe).expect("query before register"),
+            AutostartStatus::NotRegistered
+        );
 
         register(&exe).expect("register");
-        assert!(is_registered().expect("query after register"));
+        assert_eq!(
+            status(&exe).expect("query after register"),
+            AutostartStatus::RegisteredHere
+        );
 
-        // Deregistering twice is a safe no-op, not an error.
+        // A different (bogus) path reports "registered elsewhere".
+        let other = std::env::temp_dir().join("keestart-nonexistent");
+        assert_eq!(
+            status(&other).expect("query with different path"),
+            AutostartStatus::RegisteredElsewhere
+        );
+
+        // auto_reroute with the correct path is a no-op.
+        assert_eq!(
+            auto_reroute(&exe).expect("auto_reroute same path"),
+            RerouteOutcome::NoChange
+        );
+
+        // auto_reroute with a different path re-registers it there.
+        assert_eq!(
+            auto_reroute(&other).expect("auto_reroute different path"),
+            RerouteOutcome::ReRegistered
+        );
+        assert_eq!(
+            status(&other).expect("query after auto_reroute"),
+            AutostartStatus::RegisteredHere
+        );
+
+        // Clean up: deregister (from the new path's registration).
         deregister().expect("deregister");
         deregister().expect("deregister again is a no-op");
-        assert!(!is_registered().expect("query after deregister"));
+        assert_eq!(
+            status(&exe).expect("query after deregister"),
+            AutostartStatus::NotRegistered
+        );
     }
 }

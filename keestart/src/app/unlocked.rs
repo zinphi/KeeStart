@@ -134,6 +134,14 @@ impl MainScreen {
             Some(super::forms::AddForm::default())
         };
 
+        // Seed the autostart checkbox from the path-aware status: it reflects
+        // `true` only when the OS entry points at the current executable
+        // (not a stale path from a previous location).
+        let cached_autostart = std::env::current_exe()
+            .ok()
+            .and_then(|exe| autostart::status(&exe).ok())
+            .is_some_and(|s| s == autostart::AutostartStatus::RegisteredHere);
+
         Self {
             unlocked: Some(unlocked),
             keepassxc_path,
@@ -157,7 +165,7 @@ impl MainScreen {
             // that must reflect reality at once).
             last_cache_refresh: std::time::Instant::now() - Duration::from_secs(5),
             store_missing: false,
-            cached_autostart: autostart::is_registered().unwrap_or(false),
+            cached_autostart,
         }
     }
 

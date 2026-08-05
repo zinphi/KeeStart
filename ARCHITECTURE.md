@@ -625,13 +625,18 @@ Phase 6 – GUI (`keestart`, egui/eframe) — **DONE**
     Manually verified: launches without crashing against a clean `KEESTART_HOME`, lands on
     the Initialize screen. Zero `cargo clippy` warnings.
 Phase 7 – Packaging & signing
-  - **DONE** (macOS): `post_build.rs` handles code-signing with Apple Development
-    certificate, provisioning profile creation/embedding, `cargo bundle` for `.app` creation,
-    and codesigning with `keychain-access-groups` entitlement. `setup.sh` automates the
-    full setup (Rust toolchain, cargo-post/cargo-bundle, signing identity, provisioning
-    profile).
-  - Windows code-sign, macOS codesign+notarize (required for Secure Enclave), Linux
-    tarball/AppImage. Ship both binaries; `cargo deny`/`audit` gate in CI.
+  - **DONE** (macOS): `post_build.rs` assembles an UNSIGNED `.app` via `cargo bundle`
+    and copies the `KeeStartSign` Xcode project into it. Team-ID injection and code signing
+    happen at RUNTIME in `macos_cert.rs::sign_or_renew` on first app launch — a single
+    distributed `.app` works for any user with an Apple Development identity (their own
+    keychain provides the cert + Team ID). `setup.sh` automates local-dev tooling setup
+    (Rust toolchain, cargo-post/cargo-bundle).
+  - **DONE** (all platforms): `.github/workflows/release.yml` builds single-file artifacts
+    on tag push (`v*`): macOS unsigned `keestart.app`, Windows `keestart.exe`, Linux
+    binary + install helper. Self-build remains first-class via `*-support/install.*`.
+  - Windows code-sign, macOS codesign+notarize (optional; required for distributing without
+    "unidentified developer" warnings), Linux tarball/AppImage. `cargo deny`/`audit` gate
+    in CI.
 
 ## Verification
 - Unit: `store.kdbx` entry add/remove + settings-record read/write round-trip in temp dirs
@@ -664,8 +669,10 @@ override, delete with confirmations, legacy slot detection); NO config file (set
 inside `store.kdbx`); sealed-blob file (no keyring); validated absolute keepassxc path
 stored in the settings record; GUI including the attended switch-active-DB flow, Close
 button, guided initialization with platform-aware single-step/two-step flow, non-blocking
-Working screen, inactivity timeout with adjustable countdown; macOS code-signing pipeline
-(`post_build.rs` + `setup.sh`).
+Working screen, inactivity timeout with adjustable countdown; macOS unsigned `.app` bundle
+assembly in `post_build.rs` + runtime self-signing in `macos_cert.rs` (Team-ID injection +
+codesign on first launch), `setup.sh` for local-dev tooling; release artifacts via
+`.github/workflows/release.yml`.
 Excluded (v1): simultaneous multiple main DBs open at once; native KeePassXC AutoOpen-group
 cascade (see "Why single-active-DB"); user-chosen store location / multiple stores;
 FIDO2/YubiKey & no-stored-secret modes; no-prompt or software-KDF fallback;
@@ -797,8 +804,15 @@ Concrete pointers gathered during design research — check these first before r
   checks if the current process is running from a bare binary but a signed `.app` bundle
   exists in the same directory, and auto-execs the `.app` binary instead. This ensures the
   user always gets persistent SEP key storage even when launching the bare binary.
-- **macOS code-signing pipeline**: `post_build.rs` automates the full signing process:
-  find Apple Development certificate + Team ID, inject Team ID into Xcode project template,
-  create provisioning profile via xcodebuild if needed, run `cargo bundle` to create `.app`,
-  embed provisioning profile + entitlements, codesign with `keychain-access-groups`.
-  `setup.sh` automates the one-time environment setup.
+- **macOS code-signing pipeline**: `post_build.rs` assembles an UNSIGNED `.app` (via
+  `cargo bundle`) and copies the `KeeStartSign` Xcode project into it. Team-ID substitution
+  and code signing happen at RUNTIME in `macos_cert.rs::sign_or_renew`: the runtime user's
+  own Apple Development certificate + Team ID (from their keychain) are injected into the
+  bundled pbxproj, xcodebuild creates a 7-day provisioning profile, entitlements are
+  written, and the app is codesigned with `keychain-access-groups`. `setup.sh` automates
+  local-dev tooling setup.
+- **Autostart self-heal**: `keestart-core::autostart::auto_reroute()` compares the OS
+  autostart entry's stored executable path against `current_exe()`. If the app was moved
+  (or macOS re-exec'd into a signed `.app`), the entry is re-registered at the new
+  location on next launch — no stale autostart entries accumulate. The GUI shows a
+  one-shot notification when this happens; `--open` logs it to `login.log`.

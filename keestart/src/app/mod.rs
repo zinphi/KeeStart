@@ -214,13 +214,26 @@ impl App {
             }
         };
         let signing_note = protector::take_signing_status();
+        // Consume the one-shot autostart self-heal notification (if the app
+        // was moved, or macOS re-exec'd into a signed .app, autostart was
+        // re-registered to the current location).
+        let autostart_heal_note = protector::take_autostart_heal_status();
+        let mut notifications = Vec::new();
+        if let Some(note) = autostart_heal_note {
+            notifications.push(notify(NotificationKind::Info(note)));
+        }
         let screen = match protector.capability() {
             Err(keestart_core::protector::ProtectorError::PrivilegeRequired) => {
-                Screen::Refused(String::from(
+                // Show the exact setcap command with this binary's real path,
+                // so the user can copy-paste it instead of editing a placeholder.
+                let exe = std::env::current_exe()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "/path/to/keestart".to_string());
+                Screen::Refused(format!(
                     "TPM device exists but is not accessible.\n\
                  Grant access by running (once after each update):\n\
-                 sudo setcap cap_dac_override=ep /path/to/keestart\n\n\
-                 After running the command, restart KeeStart.",
+                 sudo setcap cap_dac_override=ep {exe}\n\n\
+                 After running the command, restart KeeStart."
                 ))
             }
             Err(_) => {
@@ -259,7 +272,7 @@ impl App {
             screen,
             init_phase: 0,
             two_step_init: two_step,
-            notifications: Vec::new(),
+            notifications,
             pending_renew: false,
             pin_buf: String::new(),
             pin_confirm_buf: String::new(),
