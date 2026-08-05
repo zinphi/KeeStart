@@ -53,6 +53,8 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: License audit (cargo deny)
-        uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          command: check bans licenses sources
+        # cargo-deny-action is a Docker container action (Linux-only); install
+        # cargo-deny directly so the check runs on all three OSes.
+        run: |
+          cargo install cargo-deny --locked
+          cargo deny check bans licenses sources
