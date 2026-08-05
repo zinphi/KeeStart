@@ -59,12 +59,14 @@ fn macos_post_build(manifest_dir: &Path) -> Result<(), String> {
     let team_id = find_team_id().unwrap_or_else(|_| "__TEAM_ID_PLACEHOLDER__".to_string());
     eprintln!("  -> Team ID: {team_id}");
 
-    // 2/4  cargo bundle
+    // 2/4  cargo bundle — `--format osx` produces only the .app bundle.
+    // Without it, cargo-bundle also creates a .dmg (invoking `hdiutil`,
+    // whose verbose partition-table output isn't needed here).
     step += 1;
     eprintln!("[{step}/{total_steps}] Running cargo bundle...");
     {
         let status = Command::new("cargo")
-            .args(["bundle", "--release"])
+            .args(["bundle", "--release", "--format", "osx"])
             .current_dir(manifest_dir)
             .status()
             .map_err(|e| format!("cargo bundle: {e}"))?;
@@ -76,7 +78,10 @@ fn macos_post_build(manifest_dir: &Path) -> Result<(), String> {
     // 3/4  Copy Xcode project into .app bundle
     step += 1;
     eprintln!("[{step}/{total_steps}] Copying Xcode project into .app...");
-    let app_dir = manifest_dir
+    // In a Cargo workspace, the target directory lives at the workspace root,
+    // not at the member crate's manifest dir — `cargo bundle` resolves the
+    // workspace root internally, so we must too when locating the produced .app.
+    let app_dir = find_workspace_root(manifest_dir)
         .join("target")
         .join("release")
         .join("bundle")
@@ -186,6 +191,28 @@ fn linux_post_build(manifest_dir: &Path) -> Result<(), String> {
 // -----------------------------------------------------------------------
 // Helpers (macOS only)
 // -----------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+/// Find the workspace root containing `manifest_dir`.
+///
+/// Walks up from `manifest_dir` looking for a `Cargo.toml` that declares a
+/// `[workspace]` section; if none is found, `manifest_dir` itself is the
+/// workspace root (a standalone crate is its own implicit workspace).
+fn find_workspace_root(manifest_dir: &Path) -> PathBuf {
+    let mut dir = Some(manifest_dir);
+    while let Some(d) = dir {
+        let cargo_toml = d.join("Cargo.toml");
+        if cargo_toml.is_file() {
+            if let Ok(content) = fs::read_to_string(&cargo_toml) {
+                if content.contains("[workspace]") {
+                    return d.to_path_buf();
+                }
+            }
+        }
+        dir = d.parent();
+    }
+    manifest_dir.to_path_buf()
+}
 
 #[cfg(target_os = "macos")]
 /// Recursively copy a directory tree using only Rust's std::fs.

@@ -47,10 +47,18 @@ fn render_integrity_status(
     let now = std::time::Instant::now();
     if now.duration_since(*last_cert_refresh).as_secs() >= 60 {
         *last_cert_refresh = now;
-        *cached_cert_secs = crate::protector::cert_remaining_secs();
+        *cached_cert_secs = crate::protector::cert_remaining_secs_only();
         *cached_profile_secs = crate::protector::profile_remaining_secs_only();
     }
-    if let Some(validity) = *cached_cert_secs {
+    // The overall `Signature validity` reflects the EARLIER of the two —
+    // whichever expires first determines when a renewal is needed.
+    let validity = match (*cached_cert_secs, *cached_profile_secs) {
+        (Some(c), Some(p)) => Some(c.min(p)),
+        (Some(c), None) => Some(c),
+        (None, Some(p)) => Some(p),
+        (None, None) => None,
+    };
+    if let Some(validity) = validity {
         let time_text = {
             let days = validity / 86400;
             let hours = (validity % 86400) / 3600;

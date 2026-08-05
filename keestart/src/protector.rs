@@ -7,8 +7,9 @@
 //! - `ensure_ready()` — platform-specific prerequisite checks before protector use
 //!   (macOS PIDODE: code signing cert verification + renewal; other platforms: no-op)
 //! - Integrity status queries (`take_signing_status`, `take_signing_error`,
-//!   `cert_remaining_secs`, `renew_certificate`) — cross-platform APIs that
-//!   delegate to macOS cert logic or return None/Err on other platforms.
+//!   `cert_remaining_secs_only`, `profile_remaining_secs_only`,
+//!   `renew_certificate`) — cross-platform APIs that delegate to macOS cert
+//!   logic or return None/Err on other platforms.
 //!
 //! All other modules (main.rs, app/mod.rs) call these functions without any
 //! `#[cfg(target_os)]` awareness.
@@ -162,13 +163,12 @@ pub fn take_signing_error() -> Option<String> {
     }
 }
 
-/// Get the remaining seconds until the code signing certificate or
-/// provisioning profile expires. Returns `None` on non-macOS platforms.
+/// Get the remaining seconds for the certificate only.
 #[must_use]
-pub fn cert_remaining_secs() -> Option<u64> {
+pub fn cert_remaining_secs_only() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
-        crate::macos_cert::cert_remaining_secs()
+        crate::macos_cert::cert_remaining_secs_only()
     }
     #[cfg(not(target_os = "macos"))]
     {

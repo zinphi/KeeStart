@@ -72,25 +72,13 @@ pub fn take_signing_initial() -> bool {
     initial
 }
 
-/// Get the remaining validity in seconds. Returns the minimum of certificate
-/// and provisioning profile expiry. Returns `None` if neither can be found.
-pub fn cert_remaining_secs() -> Option<u64> {
+/// Get the certificate remaining validity in seconds.
+pub fn cert_remaining_secs_only() -> Option<u64> {
     let now = SystemTime::now();
-
-    let cert_remaining = find_identity_name()
+    find_identity_name()
         .and_then(|id| cert_expiry(&id))
-        .and_then(|expiry| expiry.duration_since(now).ok());
-
-    let profile_remaining = find_profile_path()
-        .and_then(|path| profile_expiry(&path))
-        .and_then(|expiry| expiry.duration_since(now).ok());
-
-    match (cert_remaining, profile_remaining) {
-        (Some(c), Some(p)) => Some(c.min(p).as_secs()),
-        (Some(c), None) => Some(c.as_secs()),
-        (None, Some(p)) => Some(p.as_secs()),
-        (None, None) => None,
-    }
+        .and_then(|expiry| expiry.duration_since(now).ok())
+        .map(|d| d.as_secs())
 }
 
 /// Get the provisioning profile remaining validity in seconds.

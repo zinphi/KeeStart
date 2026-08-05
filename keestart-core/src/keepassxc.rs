@@ -835,7 +835,7 @@ mod tests {
     fn spawn_quick_exit() -> (std::process::Child, Pid) {
         #[cfg(unix)]
         {
-            let child = Command::new("/bin/true")
+            let child = Command::new("/usr/bin/true")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

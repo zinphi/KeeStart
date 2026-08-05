@@ -338,6 +338,14 @@ fn submit_add_form(
                 notifications.push(notify(NotificationKind::Success(
                     "Autostart enabled".to_string(),
                 )));
+                // Same tip as the manual checkbox path: advise the user to
+                // disable KeePassXC's own autostart so the two don't collide
+                // at login (both would try to open the same database).
+                notifications.push(notify(NotificationKind::Info(
+                    "Tip: disable KeePassXC's own 'Start KeePassXC at login'\n\
+                     to avoid a collision with KeeStart's auto-open"
+                        .to_string(),
+                )));
             }
         }
     }
