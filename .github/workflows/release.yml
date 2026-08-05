@@ -12,6 +12,11 @@ jobs:
   build:
     name: Package (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    # The GITHUB_TOKEN needs write to Contents to create/update the release
+    # and to generate release notes (POST /releases/generate-notes). Without
+    # it the publish step fails with "Resource not accessible by integration".
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -55,6 +60,11 @@ jobs:
         if: runner.os == 'macOS'
         run: codesign -s - target/release/bundle/osx/keestart.app
 
+      # Each Package step writes the produced archive's name to a file; the
+      # Finalize step (always runs) exposes it as a single step output.
+      # Referencing `${{ env.PACKAGE }}` set at runtime trips GitHub's static
+      # "context access might be invalid: PACKAGE" warning, and step IDs must
+      # be unique per job — so one canonical output it is.
       - name: Package (Linux / macOS)
         if: runner.os != 'Windows'
         shell: bash
@@ -64,18 +74,16 @@ jobs:
           mkdir -p "$DIR"
           if [ "$RUNNER_OS" = "macOS" ]; then
             cp -R target/release/bundle/osx/keestart.app "$DIR/"
-            cp macos-support/uninstall.sh "$DIR/"
-            chmod +x "$DIR/uninstall.sh"
           else
             cp target/release/keestart "$DIR/"
             cp keestart/KeeStartLogo.png "$DIR/"
             cp linux-support/install.sh "$DIR/"
             cp linux-support/setup-caps.sh "$DIR/"
             cp linux-support/uninstall.sh "$DIR/"
-            chmod +x "$DIR/install.sh" "$DIR/setup-caps.sh" "$DIR/uninstall.sh"
           fi
-          tar -czf "${{ matrix.asset_name }}-${VERSION}.${{ matrix.ext }}" "$DIR"
-          echo "PACKAGE=${{ matrix.asset_name }}-${VERSION}.${{ matrix.ext }}" >> "$GITHUB_ENV"
+          ARCHIVE="${{ matrix.asset_name }}-${VERSION}.${{ matrix.ext }}"
+          tar -czf "$ARCHIVE" "$DIR"
+          echo "$ARCHIVE" > archive-name
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
@@ -87,17 +95,31 @@ jobs:
           Copy-Item target/release/keestart.exe "$dir/"
           Copy-Item windows-support/install.ps1 "$dir/"
           Copy-Item windows-support/uninstall.ps1 "$dir/"
-          Compress-Archive -Path "$dir" -DestinationPath "${{ matrix.asset_name }}-$version.zip"
-          echo "PACKAGE=${{ matrix.asset_name }}-$version.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $archive = "${{ matrix.asset_name }}-$version.zip"
+          Compress-Archive -Path "$dir" -DestinationPath $archive
+          $archive | Out-File -FilePath archive-name -Encoding ascii
 
+      - name: Finalize archive name
+        id: finalize
+        shell: bash
+        run: |
+          echo "archive=$(cat archive-name)" >> "$GITHUB_OUTPUT"
+
+      # Upload the artifact as a build artifact. Using the newest published
+      # version (v6) which runs on Node 24 — v5 and older still default to
+      # Node 20 and trigger the deprecation warning.
       - name: Upload artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.asset_name }}
-          path: ${{ env.PACKAGE }}
+          path: ${{ steps.finalize.outputs.archive }}
 
+      # Publish the artifact to the GitHub Release (or upload it if the release
+      # was already created, e.g. in the web UI). v3 runs on Node 24 — v2 is
+      # frozen at Node 20 and triggers the deprecation warning.
       - name: Publish release asset
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
-          files: ${{ env.PACKAGE }}
+          files: ${{ steps.finalize.outputs.archive }}
           generate_release_notes: true
+          overwrite_files: true
