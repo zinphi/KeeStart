@@ -433,6 +433,15 @@ GUI auto-open mode whose window stays on top so the unlock prompt is always visi
   (graphical session required).
 - macOS: LaunchAgent `~/Library/LaunchAgents/org.keestart.plist` (RunAtLoad) →
   `<keestart> --autostart`; codesign the binary.
+
+Autostart self-heal: because the OS entry stores the absolute binary path, KeeStart
+re-registers it automatically on next launch if that path changed (binary/app moved, or macOS
+re-exec'd into a signed `.app` bundle). `keestart-core::autostart::status(exe_path)` compares
+the stored path against `current_exe()` (distinguishing not-registered from
+registered-elsewhere); `auto_reroute(exe_path)` re-registers a stale entry. No stale autostart
+entries accumulate. The GUI shows a one-shot "Auto-open was updated" notification; the
+`--open` login path logs it to `login.log`.
+
 Protector per OS: Windows Hello / macOS Secure Enclave (Touch ID·passcode) / Linux TPM2+PIN,
 keyed by a FIXED deterministic per-user identifier (no stored key name).
 keepassxc is invoked by a VALIDATED ABSOLUTE PATH stored INSIDE the authenticated store's
@@ -592,7 +601,9 @@ Phase 3 – Protector layer (per-OS, one backend each; MANDATORY, no fallback)
 Phase 4 – Autostart integration (per-OS, behind trait)
   - **DONE**: Windows Run key (`"<exe>" --autostart`); macOS LaunchAgent (with
     `--autostart` flag); Linux .desktop (`Exec=keestart --autostart`).
-    register/deregister/status.
+    Path-aware status (`status(exe_path)` distinguishes not-registered from
+    registered-elsewhere) + `auto_reroute(exe_path)` self-heal that re-registers
+    a stale entry at the current binary path when the app was moved.
 Phase 5 – Login launcher (one-shot, no resident process)
   - **DONE** (merged into `keestart` binary as `--autostart` mode — the universal auto-open
     login launcher; `--open` remains as the non-interactive CLI variant): unwrap sealed blob
@@ -632,8 +643,20 @@ Phase 7 – Packaging & signing
     keychain provides the cert + Team ID). `setup.sh` automates local-dev tooling setup
     (Rust toolchain, cargo-post/cargo-bundle).
   - **DONE** (all platforms): `.github/workflows/release.yml` builds single-file artifacts
-    on tag push (`v*`): macOS unsigned `keestart.app`, Windows `keestart.exe`, Linux
-    binary + install helper. Self-build remains first-class via `*-support/install.*`.
+    on tag push (`v*`) with `contents: write` (needed for release creation + generated
+    notes):
+      - macOS: unsigned `keestart.app` (ad-hoc signed for Gatekeeper right-click→Open) +
+        `uninstall.sh`
+      - Windows: `keestart.exe` + `install.ps1` + `uninstall.ps1`
+      - Linux: `keestart` binary + `install.sh` + `uninstall.sh` + `setup-caps.sh`
+        (one-time `sudo setcap`) + icon.
+    The bundled `install.sh`/`install.ps1` install the prebuilt binary WITHOUT compiling
+    (they detect a bundled binary next to them and skip `setup.*` + `cargo build`).
+    Self-build stays first-class via `*-support/install.*`. CI (`ci.yml`) is slimmed:
+    cargo cache, prebuilt audit/deny binaries (no source compile), and only clippy+test
+    compile the debug profile (release builds happen on tags).
+  - On a successful self-sign/renew, the macOS app records the injected Team ID and
+    surfaces it in the one-shot signing notification ("…successfully (Team ID: …)").
   - Windows code-sign, macOS codesign+notarize (optional; required for distributing without
     "unidentified developer" warnings), Linux tarball/AppImage. `cargo deny`/`audit` gate
     in CI.

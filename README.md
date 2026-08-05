@@ -15,10 +15,10 @@ Your database credentials are stored in a private, tool-owned KDBX vault, encryp
 
 ## Screenshots
 
-| Lock Screen | Main Screen | Initialize |
+| Initialize | Lock Screen | Main Screen |
 |:---:|:---:|:---:|
-| ![Unlock with PIN/biometric](png/LockScreen.png) | ![Entry management + autostart](png/MainScreen.png) | ![First-run setup](png/InitScreen.png) |
-| Unlock with PIN/biometric | Entry management + autostart | First-run setup |
+| ![First-run setup](png/InitScreen.png) | ![Unlock with PIN/biometric](png/LockScreen.png) | ![Entry management + autostart](png/MainScreen.png) |
+| First-run setup | Unlock with PIN/biometric | Entry management + autostart |
 
 *(Screenshots from Linux; macOS and Windows may look slightly different.)*
 
@@ -45,7 +45,7 @@ Both paths require the platform prerequisites below (TPM/SEP, KeePassXC).
 | Platform | Artifact | Run / install it |
 |----------|----------|--------|
 | macOS | `KeeStart-macOS-<ver>.tar.gz` → `keestart.app` + `uninstall.sh` | Drag `keestart.app` to `~/Applications`, first launch: right-click → **Open** once, then sign in to Xcode so the app can self-sign. Remove later with the bundled `uninstall.sh` |
-| Windows | `KeeStart-Windows-<ver>.zip` → `keestart.exe` + `install.ps1` + `uninstall.ps1` | Unzip anywhere; run `install.ps1` (installs without compiling, adds PATH + Start Menu shortcut) or run `keestart.exe` directly. Remove with `uninstall.ps1` |
+| Windows | `KeeStart-Windows-<ver>.zip` → `keestart.exe` + `install.ps1` + `uninstall.ps1` | Unzip anywhere; run `install.ps1` (installs without compiling, adds PATH + Start Menu shortcut) — this also makes `keestart` available to your shell, which Windows Hello needs. Remove with `uninstall.ps1` |
 | Linux | `KeeStart-Linux-<ver>.tar.gz` → `keestart` + `install.sh` + `uninstall.sh` + `setup-caps.sh` | Extract; run `./install.sh` (installs without compiling, desktop integration + setcap) or run `./keestart` directly. Remove with `uninstall.sh` |
 
 On macOS the `.app` is **unsigned** in the artifact: on first launch the app itself detects your Apple Development identity, creates a provisioning profile, and codesigns its own bundle — no signing secrets in CI, and a single artifact works for any user. (Your macOS app will show "unidentified developer" on first run — right-click → **Open** once to allow it.)
@@ -62,8 +62,9 @@ All three platforms follow the same build pipeline. Each step builds on the prev
 | 2. Build | `cargo build --release` | Every code change | Compiles optimized binary, embeds logo, generates platform icons |
 | 3. Post-build | `cargo post build --package keestart` | macOS: required | Bundles unsigned .app (macOS); sets TPM capability on build output (Linux) |
 | 4. Install | `./*-support/install.{sh,ps1}` | Recommended for daily use | Copies to PATH, desktop icon + .desktop/launcher, production setcap |
+| 5. Uninstall | `./*-support/uninstall.{sh,ps1}` | When removing KeeStart | Removes the binary/app, autostart entry, desktop integration — same script used by artifact installs |
 
-Steps 1-2 are required on all platforms. Step 3 is **required on macOS** (creates the unsigned `.app` bundle; the app self-signs on first launch), **optional on Linux** (dev convenience for TPM access). Step 4 is recommended for a permanent installation.
+Steps 1-2 are required on all platforms. Step 3 is **required on macOS** (creates the unsigned `.app` bundle; the app self-signs on first launch), **optional on Linux** (dev convenience for TPM access). Step 4 is recommended for a permanent installation; Step 5 is identical to the script bundled in the artifacts.
 
 ### Platform-Specific Requirements
 
@@ -92,8 +93,10 @@ If you move the binary/app to a new location, KeeStart **self-heals its autostar
 - `cargo post build` and `install.sh` both attempt to set this automatically
 
 **Autostart not working**
-- Check that `~/.config/autostart/keestart.desktop` exists
+- Check that `~/.config/autostart/keestart.desktop` exists: it should launch `keestart --autostart` (an always-on-top GUI window that unlocks and auto-opens your database once)
 - Verify an active entry is set in the KeeStart GUI (use "Set active" button)
+- If you moved KeeStart, the app updates the autostart entry automatically on next launch — you may see a one-shot "Auto-open was updated" notification
+- If KeePassXC has its own "Start KeePassXC at login" enabled, disable it to avoid two instances competing at login
 
 **PIN lockout (too many wrong attempts)**
 - The TPM will refuse further attempts for a recovery period (typically ~30s)
@@ -108,8 +111,8 @@ If you move the binary/app to a new location, KeeStart **self-heals its autostar
 - Re-run `./macos-support/setup.sh` after signing in
 
 **"keestart.app is damaged" (Gatekeeper)**
-- Run: `xattr -cr /path/to/keestart.app` to remove the quarantine attribute
-- Building with `cargo post build` properly signs it with your development certificate
+- Right-click the app → **Open** once, or run `xattr -dr com.apple.quarantine /path/to/keestart.app` to clear the quarantine attribute
+- The bundled `.app` is unsigned on purpose: it detects your Apple Development identity and self-signs on first launch (after you sign in to Xcode once), so it only looks unsigned before that first run
 
 **Touch ID not responding**
 - Verify Touch ID is enrolled: System Settings → Touch ID & Password
@@ -130,8 +133,10 @@ If you move the binary/app to a new location, KeeStart **self-heals its autostar
 - Restart your terminal after installation
 
 **Autostart not working**
-- Check `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` for the KeeStart entry
-- Verify an active entry is set in the KeeStart GUI
+- Check `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` for the KeeStart entry (should launch `keestart --autostart`)
+- Verify an active entry is set in the KeeStart GUI (use "Set active" button)
+- If you moved `keestart.exe`, the app updates the autostart entry automatically on next launch
+- If KeePassXC has its own "Start KeePassXC at login" enabled, disable it to avoid two instances competing at login
 
 ## Security
 
