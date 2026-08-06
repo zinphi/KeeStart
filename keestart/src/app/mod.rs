@@ -441,9 +441,16 @@ impl eframe::App for App {
                 Screen::Locked { .. } => {
                     self.authenticate_focus_requested = true;
                 }
-                Screen::Initialize => {
+                // The PIN field only exists on Linux (TPM2+PIN). Windows Hello
+                // and macOS render no PIN field on Initialize (two-step init /
+                // single "Set up" button), so requesting focus on `init_pin`
+                // would leave a dangling focus ID that makes accesskit panic
+                // ("Focused ID is not in the node list"). Only request focus
+                // when the field will actually be rendered.
+                Screen::Initialize if is_pin => {
                     ui.memory_mut(|mem| mem.request_focus(egui::Id::new("init_pin")));
                 }
+                Screen::Initialize => {}
                 _ => {}
             }
         }
@@ -723,7 +730,7 @@ impl eframe::App for App {
                         // already unlocked and lockout state only matters at
                         // unlock time (event-driven on the Locked screen).
                         use unlocked::MainAction;
-                        let action = unlocked::render_main(ui, protector_ref, workdir, main);
+                        let action = unlocked::render_main(ui, protector_ref, workdir, main, enter_pressed);
                         if main.open_slot_manager {
                             main.open_slot_manager = false;
                             // Slot Manager entry from Unlocked intentionally redirects to

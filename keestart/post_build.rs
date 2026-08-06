@@ -55,16 +55,19 @@ fn macos_post_build(manifest_dir: &Path) -> Result<(), String> {
     let total_steps = 2u32;
     let mut step = 0u32;
 
-    // 1/2  cargo bundle — `--format osx` produces only the unsigned .app.
-    // Without it, cargo-bundle also creates a .dmg (invoking `hdiutil`,
-    // whose verbose partition-table output isn't needed here).
+    // 1/2  cargo bundle — WITHOUT `--format osx`, cargo-bundle produces both
+    // the unsigned .app (in `bundle/osx/`) AND a .dmg (in `bundle/macos/`,
+    // invoking `hdiutil` internally). The .dmg is the release artifact.
+    // `uninstall.sh` is copied into the .app's Contents/Resources/ by
+    // cargo-bundle itself via the `resources` metadata in keestart/Cargo.toml,
+    // so it is present in the .app BEFORE the .dmg is assembled.
     // No signing identity is needed here: Team-ID injection and code signing
     // happen at runtime in macos_cert.rs::sign_or_renew (first app launch).
     step += 1;
     eprintln!("[{step}/{total_steps}] Running cargo bundle...");
     {
         let status = Command::new("cargo")
-            .args(["bundle", "--release", "--format", "osx"])
+            .args(["bundle", "--release"])
             .current_dir(manifest_dir)
             .status()
             .map_err(|e| format!("cargo bundle: {e}"))?;
@@ -73,9 +76,7 @@ fn macos_post_build(manifest_dir: &Path) -> Result<(), String> {
         }
     }
 
-    // 2/2  Copy Xcode project into .app bundle
-    step += 1;
-    eprintln!("[{step}/{total_steps}] Copying Xcode project into .app...");
+    // 2/2  Copy Xcode project into .app bundle (for runtime self-signing).
     // In a Cargo workspace, the target directory lives at the workspace root,
     // not at the member crate's manifest dir — `cargo bundle` resolves the
     // workspace root internally, so we must too when locating the produced .app.

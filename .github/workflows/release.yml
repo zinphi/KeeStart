@@ -26,7 +26,7 @@ jobs:
             ext: tar.gz
           - os: macos-latest
             asset_name: KeeStart-macOS
-            ext: tar.gz
+            ext: dmg
           - os: windows-latest
             asset_name: KeeStart-Windows
             ext: zip
@@ -70,21 +70,23 @@ jobs:
         shell: bash
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          DIR="KeeStart-${VERSION}"
-          mkdir -p "$DIR"
           if [ "$RUNNER_OS" = "macOS" ]; then
-            cp -R target/release/bundle/osx/KeeStart.app "$DIR/"
-            cp macos-support/uninstall.sh "$DIR/"
-            chmod +x "$DIR/uninstall.sh"
+            # cargo-bundle produces the .dmg in bundle/macos/ (and the .app in
+            # bundle/osx/). The .dmg is the release artifact; uninstall.sh is
+            # already bundled inside the .app at Contents/Resources/.
+            ARCHIVE="${{ matrix.asset_name }}-${VERSION}.${{ matrix.ext }}"
+            cp "target/release/bundle/macos/KeeStart.dmg" "$ARCHIVE"
           else
+            DIR="KeeStart-${VERSION}"
+            mkdir -p "$DIR"
             cp target/release/keestart "$DIR/"
             cp keestart/KeeStartLogo.png "$DIR/"
             cp linux-support/install.sh "$DIR/"
             cp linux-support/setup-caps.sh "$DIR/"
             cp linux-support/uninstall.sh "$DIR/"
+            ARCHIVE="${{ matrix.asset_name }}-${VERSION}.${{ matrix.ext }}"
+            tar -czf "$ARCHIVE" "$DIR"
           fi
-          ARCHIVE="${{ matrix.asset_name }}-${VERSION}.${{ matrix.ext }}"
-          tar -czf "$ARCHIVE" "$DIR"
           echo "$ARCHIVE" > archive-name
 
       - name: Package (Windows)

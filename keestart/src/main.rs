@@ -42,6 +42,7 @@ mod macos_cert;
 /// - `--autostart` flag → full GUI, exits after unlock → spawn KeePassXC (all platforms)
 /// - No flag → `eframe::run_native()` (GUI, normal management mode)
 fn main() -> eframe::Result<()> {
+    install_panic_hook();
     let args: Vec<String> = std::env::args().collect();
 
     // ── Dispatch: --open mode (non-interactive CLI) ──────────────────
@@ -426,6 +427,39 @@ fn log(workdir: &Workdir, message: &str) {
     {
         let _ = writeln!(file, "{timestamp} {message}");
     }
+}
+
+/// Install a panic hook that writes the panic message and backtrace to a
+/// file. The Windows GUI-subsystem build has no console, so panics are
+/// otherwise completely silent. This is a debugging aid.
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // Write to a fixed, easy-to-find location.
+        let path = std::env::var_os("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("KeeStart")
+            .join("panic.log");
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        let msg = format!(
+            "=== KeeStart panic at {} ===\n{info}\n\nBacktrace:\n{backtrace}\n",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        );
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(f, "{msg}");
+        }
+        default_hook(info);
+    }));
 }
 
 /// Load the app icon from the embedded KeeStartLogo.png.

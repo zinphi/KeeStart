@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.8.5] — 2026-08-06
+
+### Fixed
+- **Windows "Reset all" crash**: the Initialize screen unconditionally requested focus on
+  the `init_pin` widget even on Windows/macOS where no PIN field is rendered, leaving a
+  dangling focus ID that made accesskit panic ("Focused ID is not in the node list").
+  The focus request is now guarded by `is_pin`, matching the Locked screen pattern.
+- **Windows autostart delay**: the `StartupApproved\Run` blob was written with first byte
+  `0x00`, which is not a valid "enabled" value — Windows treated the entry as delayed.
+  Now writes `0x02` (enabled, immediate) so KeeStart launches at login without the
+  per-app delayed-startup treatment. (The Windows 11 system-wide `Serialize` delay is
+  deliberately left untouched — that would affect all startup apps.)
+- **Add form Enter-to-submit**: pressing Enter in the Add form's password field now
+  submits the form (same pattern as the Lock screen's PIN field). egui's TextEdit
+  surrenders focus on Enter, so detection uses `has_focus() || lost_focus()`.
+
+### Added
+- **Panic hook** (`keestart/src/main.rs`): writes panic message + backtrace to
+  `%LOCALAPPDATA%\KeeStart\panic.log` on Windows, where the GUI-subsystem build has no
+  console and panics would otherwise be completely silent.
+
+### Changed
+- **macOS release artifact is now a DMG** (`KeeStart-macOS-<ver>.dmg`) instead of a
+  tar.gz. `cargo bundle` no longer passes `--format osx`, so cargo-bundle produces the
+  `.dmg` (in `bundle/macos/`) alongside the `.app` (in `bundle/osx/`). The DMG contains
+  `KeeStart.app` + the standard `/Applications` drag-and-drop symlink.
+- **`uninstall.sh` is now bundled inside the `.app`** at `Contents/Resources/` (copied by
+  `post_build.rs`), so it travels with the app when the user drags it to `/Applications`
+  and is always available for a clean uninstall.
+
 ## [0.8.4] — 2026-08-06
 
 ### Fixed

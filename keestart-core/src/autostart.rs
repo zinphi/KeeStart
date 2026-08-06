@@ -111,10 +111,20 @@ mod platform {
     // `Run`-key entries are governed by the per-entry binary blob in this key.
     const STARTUP_APPROVED_KEY_PATH: &str =
         "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
-    // Byte 0 of the StartupApproved blob: 0x00 = enabled (immediate), 0x01 = disabled,
-    // 0x02 = enabled (delayed). We write 0x00 so KeeStart runs at login without the
-    // Windows "delayed startup" treatment.
-    const STARTUP_APPROVED_ENABLED_IMMEDIATE: u8 = 0x00;
+    // The first DWORD of the StartupApproved blob determines the entry's state:
+    //   0x02 = enabled (immediate)
+    //   0x06 = enabled (delayed) — the "delayed startup" treatment
+    //   0x03 = disabled (remaining 8 bytes = FILETIME of when it was disabled)
+    // We write 0x02 so KeeStart runs at login immediately, without the Windows
+    // "delayed startup" treatment. (0x00 is NOT a valid "enabled" value — writing
+    // it caused Windows to treat the entry as delayed.)
+    const STARTUP_APPROVED_ENABLED_IMMEDIATE: u8 = 0x02;
+    // NOTE: Windows 11 also applies a SYSTEM-WIDE startup delay (all startup apps
+    // wait until the system is "idle"), controlled by the global
+    // `HKCU\...\Explorer\Serialize` key (`WaitForIdleState` / `StartupDelayInMSec`).
+    // We deliberately do NOT modify that key — it changes behavior for ALL startup
+    // apps on the machine, which is out of scope. The per-app StartupApproved flag
+    // above is the only thing KeeStart touches.
 
     /// Write a string value to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
     /// The path is quoted so spaces in the binary path are handled correctly.
@@ -139,7 +149,8 @@ mod platform {
         let (approved_key, _) = HKCU
             .create_subkey(STARTUP_APPROVED_KEY_PATH)
             .map_err(|e| AutostartError::Backend(e.to_string()))?;
-        // 12-byte blob: byte 0 = status flag, bytes 1..11 = padding/NTFS timestamp.
+        // 12-byte blob: first DWORD = status flag (0x02 = enabled immediate),
+        // remaining 8 bytes = padding/FILETIME (all zeros for enabled).
         let mut blob = vec![0u8; 12];
         blob[0] = STARTUP_APPROVED_ENABLED_IMMEDIATE;
         approved_key
@@ -151,6 +162,12 @@ mod platform {
                 },
             )
             .map_err(|e| AutostartError::Backend(e.to_string()))?;
+
+        // NOTE: We intentionally do NOT touch the Windows 11 system-wide startup
+        // delay (`HKCU\...\Explorer\Serialize` — `WaitForIdleState` /
+        // `StartupDelayInMSec`). That would change startup behavior for ALL apps
+        // on the machine, which is out of scope. The per-app StartupApproved flag
+        // above is the only thing KeeStart modifies.
         Ok(())
     }
 

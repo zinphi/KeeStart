@@ -122,6 +122,7 @@ pub fn render_add_form(
     notifications: &mut Vec<Notification>,
     selected: &mut Option<Uuid>,
     cached_autostart: &mut bool,
+    enter_pressed: bool,
 ) {
     let Some(form) = add_form.as_mut() else {
         return;
@@ -175,11 +176,21 @@ pub fn render_add_form(
         });
 
         // ── Password field with eye-reveal toggle ───────────────────
+        let mut password_enter = false;
         ui.horizontal(|ui| {
             ui.label("Password:");
-            let _pw = ui
+            let pw = ui
                 .add(egui::TextEdit::singleline(&mut form.password).password(!form.show_password))
                 .on_hover_text("The database password (leave empty for keyfile-only databases).");
+            // Pressing Enter in the password field submits the form. egui's
+            // TextEdit may still have focus or may have just surrendered it
+            // on Enter, so accept either state (same pattern as the Lock
+            // screen's PIN field). Re-request focus so the user can keep
+            // typing if validation fails.
+            if (pw.has_focus() || pw.lost_focus()) && enter_pressed {
+                pw.request_focus();
+                password_enter = true;
+            }
             // Eye emoji button: hold to reveal the password text.
             let eye = ui
                 .add(egui::Button::new("\u{1F441}"))
@@ -202,7 +213,7 @@ pub fn render_add_form(
             let add_btn = ui
                 .add_enabled(can_submit, egui::Button::new("Add"))
                 .on_hover_text("Verify credentials and add this entry to the store.");
-            if add_btn.clicked() {
+            if add_btn.clicked() || (can_submit && password_enter) {
                 if let Some(kx_path) = keepassxc_path.clone() {
                     match submit_add_form(
                         protector,

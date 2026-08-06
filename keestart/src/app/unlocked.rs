@@ -217,6 +217,7 @@ pub fn render_main(
     protector: &dyn Protector,
     workdir: &Workdir,
     main: &mut MainScreen,
+    enter_pressed: bool,
 ) -> MainAction {
     // ── Auto-lock idle tracking ─────────────────────────────────────
     // Only track activity when the store is actually unlocked.
@@ -290,6 +291,7 @@ pub fn render_main(
             notifications,
             selected,
             cached_autostart,
+            enter_pressed,
         );
     }
 

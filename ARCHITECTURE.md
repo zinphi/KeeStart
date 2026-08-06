@@ -428,7 +428,12 @@ Holds just `store.kdbx` and the sealed secret blob (perms tightened) — no conf
 Autostart runs `keestart --autostart` with NO other arguments (less tamper surface) — the
 GUI auto-open mode whose window stays on top so the unlock prompt is always visible:
 - Windows: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `KeeStart` →
-  `"<keestart.exe>" --autostart`. Registry via `winreg`.
+  `"<keestart.exe>" --autostart`. Registry via `winreg`. To avoid the Windows
+  "delayed startup" treatment, the entry is also marked "enabled, immediate" in
+  `HKCU\...\Explorer\StartupApproved\Run` (first DWORD `0x02`). KeeStart does NOT
+  modify the Windows 11 system-wide startup delay (`HKCU\...\Explorer\Serialize` —
+  `WaitForIdleState` / `StartupDelayInMSec`), since that would change startup
+  behavior for ALL apps on the machine, which is out of scope.
 - Linux: XDG autostart `~/.config/autostart/keestart.desktop` → `Exec=keestart --autostart`
   (graphical session required).
 - macOS: LaunchAgent `~/Library/LaunchAgents/org.keestart.plist` (RunAtLoad) →
@@ -645,8 +650,9 @@ Phase 7 – Packaging & signing
   - **DONE** (all platforms): `.github/workflows/release.yml` builds single-file artifacts
     on tag push (`v*`) with `contents: write` (needed for release creation + generated
     notes):
-      - macOS: unsigned `KeeStart.app` (ad-hoc signed for Gatekeeper right-click→Open) +
-        `uninstall.sh`
+      - macOS: `KeeStart-macOS-<ver>.dmg` (unsigned `KeeStart.app`, ad-hoc signed for
+        Gatekeeper right-click→Open; `uninstall.sh` bundled inside the `.app` at
+        `Contents/Resources/`)
       - Windows: `keestart.exe` + `install.ps1` + `uninstall.ps1`
       - Linux: `keestart` binary + `install.sh` + `uninstall.sh` + `setup-caps.sh`
         (one-time `sudo setcap`) + icon.

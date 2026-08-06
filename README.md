@@ -15,10 +15,10 @@ Your database credentials are stored in a private, tool-owned KDBX vault, encryp
 
 ## Screenshots
 
-| Initialize | Lock Screen | Main Screen |
-|:---:|:---:|:---:|
+|               Initialize               |                   Lock Screen                    |                     Main Screen                     |
+| :------------------------------------: | :----------------------------------------------: | :-------------------------------------------------: |
 | ![First-run setup](png/InitScreen.png) | ![Unlock with PIN/biometric](png/LockScreen.png) | ![Entry management + autostart](png/MainScreen.png) |
-| First-run setup | Unlock with PIN/biometric | Entry management + autostart |
+|            First-run setup             |            Unlock with PIN/biometric             |            Entry management + autostart             |
 
 *(Screenshots from Linux; macOS and Windows may look slightly different.)*
 
@@ -42,11 +42,11 @@ Both paths require the platform prerequisites below (TPM/SEP, KeePassXC).
 
 ### Option A: Prebuilt artifacts
 
-| Platform | Artifact | Run / install it |
-|----------|----------|--------|
-| macOS | `KeeStart-macOS-<ver>.tar.gz` → `KeeStart.app` + `uninstall.sh` | Drag `KeeStart.app` to `~/Applications`, first launch: right-click → **Open** once, then sign in to Xcode so the app can self-sign. Remove later with the bundled `uninstall.sh` |
-| Windows | `KeeStart-Windows-<ver>.zip` → `keestart.exe` + `install.ps1` + `uninstall.ps1` | Unzip anywhere; run `install.ps1` (installs without compiling, adds PATH + Start Menu shortcut) — this also makes `keestart` available to your shell, which Windows Hello needs. Remove with `uninstall.ps1` |
-| Linux | `KeeStart-Linux-<ver>.tar.gz` → `keestart` + `install.sh` + `uninstall.sh` + `setup-caps.sh` | Extract; run `./install.sh` (installs without compiling, desktop integration + setcap) or run `./keestart` directly. Remove with `uninstall.sh` |
+| Platform | Artifact                                                                                     | Run / install it                                                                                                                                                                                                   |
+| -------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| macOS    | `KeeStart-macOS-<ver>.dmg` → `KeeStart.app`                                                  | Open the DMG, drag `KeeStart.app` to `~/Applications`, first launch: right-click → **Open** once, then sign in to Xcode so the app can self-sign. Remove later with `KeeStart.app/Contents/Resources/uninstall.sh` |
+| Windows  | `KeeStart-Windows-<ver>.zip` → `keestart.exe` + `install.ps1` + `uninstall.ps1`              | Unzip anywhere; run `install.ps1` (installs without compiling, adds PATH + Start Menu shortcut) — this also makes `keestart` available to your shell, which Windows Hello needs. Remove with `uninstall.ps1`       |
+| Linux    | `KeeStart-Linux-<ver>.tar.gz` → `keestart` + `install.sh` + `uninstall.sh` + `setup-caps.sh` | Extract; run `./install.sh` (installs without compiling, desktop integration + setcap) or run `./keestart` directly. Remove with `uninstall.sh`                                                                    |
 
 On macOS the `.app` is **unsigned** in the artifact: on first launch the app itself detects your Apple Development identity, creates a provisioning profile, and codesigns its own bundle — no signing secrets in CI, and a single artifact works for any user. (Your macOS app will show "unidentified developer" on first run — right-click → **Open** once to allow it.)
 
@@ -56,13 +56,13 @@ On Linux, TPM access requires a one-time `sudo setcap cap_dac_override=ep /path/
 
 All three platforms follow the same build pipeline. Each step builds on the previous one:
 
-| Step | Command | When | Does |
-|------|---------|------|------|
-| 1. Setup | `./*-support/setup.{sh,ps1}` | Once, first time | Checks TPM/SEP/Hello, installs system deps, finds KeePassXC |
-| 2. Build | `cargo build --release` | Every code change | Compiles optimized binary, embeds logo, generates platform icons |
-| 3. Post-build | `cargo post build --package keestart` | macOS: required | Bundles unsigned .app (macOS); sets TPM capability on build output (Linux) |
-| 4. Install | `./*-support/install.{sh,ps1}` | Recommended for daily use | Copies to PATH, desktop icon + .desktop/launcher, production setcap |
-| 5. Uninstall | `./*-support/uninstall.{sh,ps1}` | When removing KeeStart | Removes the binary/app, autostart entry, desktop integration — same script used by artifact installs |
+| Step          | Command                               | When                      | Does                                                                                                 |
+| ------------- | ------------------------------------- | ------------------------- | ---------------------------------------------------------------------------------------------------- |
+| 1. Setup      | `./*-support/setup.{sh,ps1}`          | Once, first time          | Checks TPM/SEP/Hello, installs system deps, finds KeePassXC                                          |
+| 2. Build      | `cargo build --release`               | Every code change         | Compiles optimized binary, embeds logo, generates platform icons                                     |
+| 3. Post-build | `cargo post build --package keestart` | macOS: required           | Bundles unsigned .app (macOS); sets TPM capability on build output (Linux)                           |
+| 4. Install    | `./*-support/install.{sh,ps1}`        | Recommended for daily use | Copies to PATH, desktop icon + .desktop/launcher, production setcap                                  |
+| 5. Uninstall  | `./*-support/uninstall.{sh,ps1}`      | When removing KeeStart    | Removes the binary/app, autostart entry, desktop integration — same script used by artifact installs |
 
 Steps 1-2 are required on all platforms. Step 3 is **required on macOS** (creates the unsigned `.app` bundle; the app self-signs on first launch), **optional on Linux** (dev convenience for TPM access). Step 4 is recommended for a permanent installation; Step 5 is identical to the script bundled in the artifacts.
 
