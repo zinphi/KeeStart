@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.8.4] — 2026-08-06
+
+### Fixed
+- **Reset-all regression (Linux)**: `TpmPinProtector::delete()` now reads the base handle
+  from the sealed blob payload (the authoritative source of the active slot) instead of
+  relying on `chosen_base`, which could be stale or unset on the Locked screen. This
+  ensures the correct TPM slot is evicted during "Reset all" and `--uninstall`.
+- **`Protector::delete()` trait signature** now accepts `Option<&SealedBlob>` so each
+  backend can locate its key using its own identifier (Linux TPM reads the slot handle
+  from the blob; Windows Hello / macOS use `key_id` as before)
+
+### Changed
+- **Slot status reorganization**: `Sealed` → `Mine` (matching system+user tags),
+  `Orphaned` → `OtherOS` (different OS install). Removed `LegacyKeeStart` (no longer
+  exists), `Provisioned` (single-step setup), and the dead `Orphaned` enum variant
+  (the GUI derives "Orphaned" from `Mine` + `active_slot_base`)
+- **Slot Manager display**: shows "Me" (green) for the active slot, "Orphaned" (red)
+  for matching-tags-but-not-active, "thisOS"/"me" (green) for matching machine/user,
+  other OS (orange), other user (orange), occupied-other (blue), empty (gray) with
+  human-readable labels instead of raw hex/uid values
+- **Uninstall scripts homogenized** across all platforms: removed redundant autostart
+  removal (already handled by `keestart --uninstall`) and the workdir confirmation
+  prompt (workdir is already emptied by `keestart --uninstall`)
+- **README.md**: added Features section, updated macOS troubleshooting for runtime
+  self-signing, added legal disclaimer
+
 ## [0.8.3] — 2026-08-05
 
 ### Added

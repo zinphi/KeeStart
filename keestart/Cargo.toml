@@ -27,6 +27,7 @@ ico = "0.5"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target."cfg(all(unix, not(target_os = \"macos\")))".dependencies]
+hex = "0.4"
 rpassword = "7.3"
 
 [target."cfg(windows)".build-dependencies]

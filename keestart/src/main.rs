@@ -357,7 +357,13 @@ fn run_uninstall() {
     }
 
     // Delete the hardware-backed Protector key (TPM/SEP/Hello credential).
-    if let Err(e) = protector.delete(keestart_core::protector::KEY_ID) {
+    // Pass the sealed blob so backends that need it (e.g. Linux TPM reads
+    // the base handle from the blob payload) can locate their key.
+    let blob = workdir
+        .read_sealed_blob()
+        .ok()
+        .and_then(|b| SealedBlob::from_bytes(&b).ok());
+    if let Err(e) = protector.delete(keestart_core::protector::KEY_ID, blob.as_ref()) {
         eprintln!("keestart --uninstall: protector key deletion failed: {e}");
     } else {
         eprintln!("keestart --uninstall: hardware protector key deleted");

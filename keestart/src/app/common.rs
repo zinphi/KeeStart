@@ -282,7 +282,15 @@ pub fn perform_reset_all(
     // We don't fail the reset if these steps fail — the files are the
     // critical part and we want to remove them regardless.
     let _ = keestart_core::autostart::deregister();
-    let _ = protector.delete(keestart_core::protector::KEY_ID);
+
+    // Pass the sealed blob to the protector so backends that need it
+    // (e.g. Linux TPM reads the base handle from the blob payload) can
+    // locate their key. Other backends ignore it and use key_id alone.
+    let blob = workdir
+        .read_sealed_blob()
+        .ok()
+        .and_then(|b| keestart_core::protector::SealedBlob::from_bytes(&b).ok());
+    let _ = protector.delete(keestart_core::protector::KEY_ID, blob.as_ref());
 
     // These MUST succeed for a clean reset. If either file can't be removed,
     // the old state would persist and potentially corrupt a new setup.

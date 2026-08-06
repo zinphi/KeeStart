@@ -78,6 +78,13 @@ After installation or artifact download, run `keestart` from your terminal (or `
 
 If you move the binary/app to a new location, KeeStart **self-heals its autostart entry** on next launch: the OS login entry is re-registered at the new path automatically. You'll see a one-shot notification when this happens.
 
+## Features
+
+- **TPM Slot Manager** (Linux) — view, select, override, and delete TPM persistent handle slots from the GUI. Accessible from the Locked, Initialize, and Main screens. Shows slot status (Me / Orphaned / Other OS / Other user / Occupied), creation time, and machine/user tags.
+- **Inactivity auto-lock** — the store automatically locks after a configurable timeout (10–300s, default 60s) when there's no user interaction.
+- **macOS code-signing self-heal** — the app detects your Apple Development identity, creates a provisioning profile, and codesigns its own bundle on first launch. A "Signature validity" indicator with a manual "Renew" button is shown in the GUI.
+- **`--uninstall` mode** — the per-platform uninstall scripts invoke `keestart --uninstall` before removing the binary. This performs a full hardware + data reset: deregisters autostart, deletes the hardware-backed Protector key (TPM handle / Secure Enclave key / Windows Hello credential), and removes the private store files.
+
 ## Troubleshooting
 
 ### Linux
@@ -105,10 +112,10 @@ If you move the binary/app to a new location, KeeStart **self-heals its autostar
 
 ### macOS
 
-**"No Apple Development certificate found"**
+**"Code signing error" / "No Apple Development certificate found"**
 - Open Xcode → Settings → Accounts → sign in with your Apple ID
 - A free Apple Developer account is sufficient (no paid membership needed)
-- Re-run `./macos-support/setup.sh` after signing in
+- The app self-signs at **runtime** on first launch — no manual signing step is needed for the prebuilt artifact. If you're building from source, re-run `./macos-support/setup.sh` after signing in
 
 **"KeeStart.app is damaged" (Gatekeeper)**
 - Right-click the app → **Open** once, or run `xattr -dr com.apple.quarantine /path/to/KeeStart.app` to clear the quarantine attribute
@@ -117,6 +124,7 @@ If you move the binary/app to a new location, KeeStart **self-heals its autostar
 **Touch ID not responding**
 - Verify Touch ID is enrolled: System Settings → Touch ID & Password
 - Ensure you're running from a signed `.app` bundle (bare binary = session-only SEP key)
+- If the app was moved or the certificate expired (7-day private-team certs), the app re-signs itself automatically on next launch — you may see a "Signature validity" indicator in the GUI with a manual "Renew" button
 
 ### Windows
 
@@ -156,3 +164,15 @@ If you move the binary/app to a new location, KeeStart **self-heals its autostar
 ## License
 
 MIT — see [LICENSE](LICENSE)
+
+## Disclaimer
+
+**KeeStart is provided "as is", without warranty of any kind, express or implied, including but not limited to the warranties of merchantability, fitness for a particular purpose, and noninfringement. In no event shall the authors or copyright holders be liable for any claim, damages, or other liability, whether in an action of contract, tort, or otherwise, arising from, out of, or in connection with the software or the use or other dealings in the software.**
+
+KeeStart is an independent, community-developed tool and is **not affiliated with, endorsed by, or sponsored by** the KeePassXC project, KeePassXC team, or any of its contributors. "KeePassXC" is a trademark of its respective owners. KeeStart does not modify, patch, or redistribute KeePassXC — it only launches it as a separate, unmodified application.
+
+**Use at your own risk.** KeeStart manages access to your password database credentials. While it is designed with security in mind, no software is perfect. You are responsible for:
+- Keeping your KeePassXC database files and master passwords safe
+- Understanding that a hardware failure, TPM reset, or OS reinstall may invalidate the hardware-bound secret and require re-setup
+- Ensuring you have appropriate backups of your KeePassXC database files
+- Reviewing the [SECURITY.md](SECURITY.md) threat model before relying on KeeStart for critical access

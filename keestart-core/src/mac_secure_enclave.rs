@@ -136,7 +136,7 @@ impl Protector for MacSecureEnclaveProtector {
         Ok(secrecy::SecretBox::new(Box::new(bytes)))
     }
 
-    fn delete(&self, key_id: &str) -> Result<(), ProtectorError> {
+    fn delete(&self, key_id: &str, _blob: Option<&SealedBlob>) -> Result<(), ProtectorError> {
         let _ = delete_key(key_id);
         self.key.take();
         Ok(())

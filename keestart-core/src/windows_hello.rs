@@ -120,7 +120,7 @@ impl Protector for WindowsHelloProtector {
         Ok(secrecy::SecretBox::new(Box::new(bytes)))
     }
 
-    fn delete(&self, key_id: &str) -> Result<(), ProtectorError> {
+    fn delete(&self, key_id: &str, _blob: Option<&SealedBlob>) -> Result<(), ProtectorError> {
         let name = HSTRING::from(key_id);
         KeyCredentialManager::DeleteAsync(&name)
             .map_err(to_backend_error)?
@@ -291,7 +291,7 @@ mod tests {
         let key_id = "test_provision_wrap_unwrap";
 
         // Clean up from any previous failed run.
-        let _ = backend.delete(key_id);
+        let _ = backend.delete(key_id, None);
 
         // Single prompt: wrap auto-provisions + signs.
         let secret = MasterSecret::new(Box::new([0xABu8; 32]));
@@ -306,6 +306,6 @@ mod tests {
         assert_eq!(unwrapped.expose_secret(), secret.expose_secret());
 
         // Clean up.
-        backend.delete(key_id).expect("delete should succeed");
+        backend.delete(key_id, None).expect("delete should succeed");
     }
 }

@@ -139,7 +139,7 @@ mod tests {
             Ok(secrecy::SecretBox::new(Box::new(self.secret_bytes)))
         }
 
-        fn delete(&self, _key_id: &str) -> Result<(), ProtectorError> {
+        fn delete(&self, _key_id: &str, _blob: Option<&SealedBlob>) -> Result<(), ProtectorError> {
             Ok(())
         }
 
@@ -332,7 +332,7 @@ mod tests {
         protector
             .capability()
             .expect("Windows Hello must be supported/enrolled to run this test");
-        protector.delete(KEY_ID).ok(); // clean slate; ignore "not found"
+        protector.delete(KEY_ID, None).ok(); // clean slate; ignore "not found"
         protector
             .provision(KEY_ID)
             .expect("provision (complete the Hello prompt)");
@@ -362,6 +362,6 @@ mod tests {
         open_active_entry(&protector, &workdir)
             .expect("end-to-end handover should succeed (complete the Hello prompt)");
 
-        protector.delete(KEY_ID).expect("delete");
+        protector.delete(KEY_ID, None).expect("delete");
     }
 }

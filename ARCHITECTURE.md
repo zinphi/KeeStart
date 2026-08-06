@@ -357,12 +357,13 @@ upper OEM persistent range to avoid conflicts with firmware/OS keys in `0x8101_x
 
 **Slot status** (`SlotStatus` enum):
 - `Empty` — both handles free
-- `Provisioned` — primary key exists, sealed KeyedHash not yet created
-- `Sealed` — both exist (fully set up)
-- `Orphaned` — KeeStart slot but different OS install (system_tag mismatch)
+- `Mine` — KeeStart slot with matching system+user tags
+- `OtherOS` — KeeStart slot but different OS install (system_tag mismatch)
 - `OtherUser` — KeeStart slot but different user (user_tag mismatch)
 - `OccupiedOther` — handle occupied but not a KeeStart key
-- `LegacyKeeStart` — old KeeStart RSA key from before authPolicy markers (empty authPolicy, restricted decrypt)
+
+The GUI derives the display status from `Mine` + `active_slot_base`: "Me" (green) when
+the slot is the active one, "Orphaned" (red) when it's a leftover from a previous setup.
 
 **Slot scanning**: `scan_slots()` iterates 16 base handles, reads each primary key's public
 area, checks the authPolicy for the KeeStart marker, and classifies the status. Results are
@@ -379,7 +380,6 @@ and warn before deletion.
 - Actions per slot: Select (empty slots), Override (KeeStart slots, deletes and selects), Delete (KeeStart slots with confirmation)
 - Deleting the active slot triggers `ActiveSlotDestroyed` → full reset-all → Initialize
 - Inline confirmation: "⚠ Really delete slot 0x... (sealed)? This cannot be undone." with [Yes, delete it] [Cancel]
-- Legacy KeeStart slots are detected and shown with "Legacy Keestart" status (yellow)
 - `ReturnScreen::Unlocked` → intentionally redirects to `Screen::Locked` (secrets zeroized on slot manager entry)
 
 ## Switch/Close active DB flow (GUI-only, attended — never part of `keestart --autostart`)
@@ -590,8 +590,8 @@ Phase 3 – Protector layer (per-OS, one backend each; MANDATORY, no fallback)
     `is_persistent()`/`ensure_persistence_known()` for mode detection.
   - TpmPin — **DONE** (`keestart-core::tpm_pin`): TPM2 seal + auth-value PIN via `tss-esapi`.
     Uses persistent handles (`0x810A_0001` range) with authPolicy markers for slot
-    identification. Slot scanning, slot management (select/override/delete), legacy KeeStart
-    slot detection, DA lockout status queries. `capability`/`provision`/`wrap`/`unwrap`/
+    identification. Slot scanning, slot management (select/override/delete), DA lockout
+    status queries. `capability`/`provision`/`wrap`/`unwrap`/
     `delete`/`scan_slots`/`delete_slot`/`set_preferred_slot`/`lockout_status` all implemented.
   - Capability probe (TPM/SEP) → REFUSE setup if none, checked at GUI first-launch before
     any Add-DB UI. wrap/unwrap. Spike real-hardware TPM DA-lockout behavior — explicitly
@@ -688,7 +688,7 @@ active entry at a time; single-invocation cold-start login-open; per-OS autostar
 mandatory hardware-throttled Protector per OS (Windows Hello / macOS Touch ID·passcode /
 Linux TPM2-PIN) keyed by a fixed deterministic identifier, refusing setup when no TPM/SEP;
 TPM persistent handles with authPolicy markers and full slot management UI (scan, select,
-override, delete with confirmations, legacy slot detection); NO config file (settings live
+override, delete with confirmations); NO config file (settings live
 inside `store.kdbx`); sealed-blob file (no keyring); validated absolute keepassxc path
 stored in the settings record; GUI including the attended switch-active-DB flow, Close
 button, guided initialization with platform-aware single-step/two-step flow, non-blocking
@@ -799,7 +799,7 @@ Concrete pointers gathered during design research — check these first before r
   avoid firmware/OS key conflicts). Primary RSA 2048-bit storage keys carry a 32-byte
   authPolicy digest with `"KeSt"` magic marker for slot identification. `scan_slots()`
   iterates 16 candidate base handles, reads public areas, and classifies as Empty,
-  Provisioned, Sealed, Orphaned, OtherUser, OccupiedOther, or LegacyKeeStart. Set the
+  Mine, OtherOS, OtherUser, or OccupiedOther. Set the
   DA-lockout policy explicitly at provision time via `TPM2_DictionaryAttackParameters` —
   three FIXED parameters, not exponential/escalating: `maxTries` (failed attempts before
   lockout), `recoveryTime` (wait after lockout before another DA-protected-object attempt),

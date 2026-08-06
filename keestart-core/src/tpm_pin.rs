@@ -293,11 +293,24 @@ impl Protector for TpmPinProtector {
         self.pin.replace(Some(pin));
     }
 
-    fn delete(&self, _key_id: &str) -> Result<(), ProtectorError> {
+    fn delete(&self, _key_id: &str, blob: Option<&SealedBlob>) -> Result<(), ProtectorError> {
         let _ = _key_id;
-        let base = match *self.chosen_base.borrow() {
-            Some(b) => b,
-            None => return Ok(()),
+        // The sealed blob is the authoritative source of the active slot's
+        // base handle. `chosen_base` is mutable state that can be changed by
+        // user slot selection — never use it as the basis for deletion.
+        let base = match blob {
+            Some(blob) if blob.backend() == Backend::TpmPin => {
+                let payload = blob.payload();
+                if payload.len() != 4 {
+                    return Err(ProtectorError::InvalidBlob);
+                }
+                u32::from_le_bytes(
+                    payload[0..4]
+                        .try_into()
+                        .map_err(|_| ProtectorError::InvalidBlob)?,
+                )
+            }
+            _ => return Ok(()),
         };
         with_ctx(&self.ctx, |ctx| {
             for offset in 0..2u32 {
@@ -418,48 +431,18 @@ impl Protector for TpmPinProtector {
                 };
 
                 let marker = decode_marker(auth_policy_bytes);
-                let has_sealed = is_handle_free(ctx, base + 1);
                 let status = match marker {
                     Some(ref m) => {
                         let ours = m.system_tag == current_system && m.user_tag == current_user;
                         if !ours && m.system_tag != current_system {
-                            SlotStatus::Orphaned
+                            SlotStatus::OtherOS
                         } else if !ours {
                             SlotStatus::OtherUser
-                        } else if has_sealed {
-                            // Marked as ours but sealed KeyedHash is missing → incomplete.
-                            SlotStatus::Provisioned
                         } else {
-                            SlotStatus::Sealed
+                            SlotStatus::Mine
                         }
                     }
-                    None => {
-                        // Check for legacy KeeStart key: RSA restricted decryption key
-                        // with empty authPolicy (all zeros). These were created before
-                        // the authPolicy marker was implemented.
-                        let is_empty_policy = auth_policy_bytes.iter().all(|b| *b == 0);
-                        if is_empty_policy {
-                            // Verify it's a restricted decryption RSA key (not some other app's).
-                            if let Public::Rsa {
-                                object_attributes, ..
-                            } = &public
-                            {
-                                // TPMA_OBJECT bit 17 = decrypt, bit 18 = restricted
-                                if object_attributes.0 & 0x0002_0000 != 0 // decrypt
-                                    && object_attributes.0 & 0x0004_0000 != 0
-                                // restricted
-                                {
-                                    SlotStatus::LegacyKeeStart
-                                } else {
-                                    SlotStatus::OccupiedOther
-                                }
-                            } else {
-                                SlotStatus::OccupiedOther
-                            }
-                        } else {
-                            SlotStatus::OccupiedOther
-                        }
-                    }
+                    None => SlotStatus::OccupiedOther,
                 };
 
                 slots.push(SlotInfo {
@@ -860,7 +843,7 @@ mod tests {
         use crate::pwgen::generate_master_secret;
         let backend = TpmPinProtector::new();
         backend.capability().expect("TPM must be available");
-        let _ = backend.delete(KEY_ID);
+        let _ = backend.delete(KEY_ID, None);
         let pin = SecretString::from("1234".to_string());
 
         backend.set_pin(pin.clone());
@@ -891,7 +874,7 @@ mod tests {
         assert!(matches!(err, ProtectorError::AuthFailed));
         eprintln!("  [6/8] wrong PIN → AuthFailed OK");
 
-        backend.delete(KEY_ID).expect("delete");
+        backend.delete(KEY_ID, Some(&blob)).expect("delete");
         eprintln!("  [7/8] delete OK");
 
         backend.set_pin(pin);

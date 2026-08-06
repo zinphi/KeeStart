@@ -215,19 +215,14 @@ pub struct MarkerInfo {
 pub enum SlotStatus {
     /// Both handles are free.
     Empty,
-    /// KeeStart primary key exists, but sealed KeyedHash not yet created.
-    Provisioned,
-    /// Both primary key and sealed KeyedHash exist (fully set up).
-    Sealed,
+    /// KeeStart slot with matching system+user tags.
+    Mine,
     /// KeeStart slot but created under a different OS install (system_tag mismatch).
-    Orphaned,
+    OtherOS,
     /// KeeStart slot but created by a different user (user_tag mismatch).
     OtherUser,
     /// Handle occupied but not a KeeStart key (no marker in authPolicy).
     OccupiedOther,
-    /// Looks like an old KeeStart RSA storage key from before authPolicy markers.
-    /// RSA restricted decryption key with empty authPolicy — likely pre-marker KeeStart.
-    LegacyKeeStart,
 }
 
 /// Decoded information about a single TPM slot (pair of persistent handles).
@@ -279,9 +274,14 @@ pub trait Protector {
 
     /// Deprovision (delete) the device-bound key, e.g. as part of "Reset all".
     ///
+    /// `blob` is the sealed blob from disk (if available). Backends that need
+    /// additional context to locate their key (e.g. Linux TPM reads the base
+    /// handle from the blob payload) use it; others ignore it and rely on
+    /// `key_id` alone.
+    ///
     /// # Errors
     /// Returns [`ProtectorError::Backend`] on a platform API failure.
-    fn delete(&self, key_id: &str) -> Result<(), ProtectorError>;
+    fn delete(&self, key_id: &str, blob: Option<&SealedBlob>) -> Result<(), ProtectorError>;
 
     /// Set a PIN for the next auth-gated operation (Linux TPM2+PIN only).
     ///
@@ -448,7 +448,7 @@ mod tests {
             Ok(secrecy::SecretBox::new(Box::new(bytes)))
         }
 
-        fn delete(&self, _key_id: &str) -> Result<(), ProtectorError> {
+        fn delete(&self, _key_id: &str, _blob: Option<&SealedBlob>) -> Result<(), ProtectorError> {
             *self.provisioned.borrow_mut() = false;
             Ok(())
         }
@@ -499,7 +499,7 @@ mod tests {
         let round_tripped = protector.unwrap(KEY_ID, &blob).expect("unwrap");
         assert_eq!(round_tripped.expose_secret(), secret.expose_secret());
 
-        protector.delete(KEY_ID).expect("delete");
+        protector.delete(KEY_ID, None).expect("delete");
         assert!(protector.wrap(KEY_ID, &secret).is_err());
     }
 }
