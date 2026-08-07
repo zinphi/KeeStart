@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.7] — 2026-08-07
+
+### Fixed
+- **macOS release build**: the DMG is produced by cargo-bundle at
+  `target/release/bundle/dmg/` (not `bundle/macos/`). The `release.yml` packaging step
+  now copies `KeeStart.dmg` from the correct path, fixing the macOS release build failure.
+
 ## [0.8.6] — 2026-08-07
 
 ### Changed
