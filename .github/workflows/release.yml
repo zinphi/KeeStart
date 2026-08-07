@@ -71,11 +71,17 @@ jobs:
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           if [ "$RUNNER_OS" = "macOS" ]; then
-            # cargo-bundle produces the .dmg in bundle/dmg/ (and the .app in
-            # bundle/osx/). The .dmg is the release artifact; uninstall.sh is
-            # already bundled inside the .app at Contents/Resources/.
+            # cargo-bundle produces ONLY the .app (in bundle/osx/), with the
+            # Xcode project + uninstall.sh already copied in by post_build.rs.
+            # Create the DMG manually via hdiutil so the .app is fully prepared
+            # before the DMG is assembled. Add a /Applications symlink for the
+            # standard drag-and-drop affordance.
+            DIR="KeeStart-${VERSION}"
+            mkdir -p "$DIR"
+            cp -R target/release/bundle/osx/KeeStart.app "$DIR/"
+            ln -s /Applications "$DIR/Applications"
             ARCHIVE="${{ matrix.asset_name }}-${VERSION}.${{ matrix.ext }}"
-            cp "target/release/bundle/dmg/KeeStart.dmg" "$ARCHIVE"
+            hdiutil create -volname "KeeStart" -srcfolder "$DIR" -ov -format UDZO "$ARCHIVE"
           else
             DIR="KeeStart-${VERSION}"
             mkdir -p "$DIR"

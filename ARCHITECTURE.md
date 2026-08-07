@@ -652,7 +652,10 @@ Phase 7 – Packaging & signing
     notes):
       - macOS: `KeeStart-macOS-<ver>.dmg` (unsigned `KeeStart.app`, ad-hoc signed for
         Gatekeeper right-click→Open; `uninstall.sh` bundled inside the `.app` at
-        `Contents/Resources/`)
+        `Contents/Resources/`). The DMG is created manually via `hdiutil` in
+        `release.yml` after `cargo bundle --format osx` produces the `.app` and
+        `post_build.rs` copies the Xcode project + `uninstall.sh` into it — so the
+        DMG's embedded `.app` is complete before assembly.
       - Windows: `keestart.exe` + `install.ps1` + `uninstall.ps1`
       - Linux: `keestart` binary + `install.sh` + `uninstall.sh` + `setup-caps.sh`
         (one-time `sudo setcap`) + icon.

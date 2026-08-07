@@ -52,22 +52,20 @@ fn run() -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn macos_post_build(manifest_dir: &Path) -> Result<(), String> {
-    let total_steps = 2u32;
+    let total_steps = 3u32;
     let mut step = 0u32;
 
-    // 1/2  cargo bundle — WITHOUT `--format osx`, cargo-bundle produces both
-    // the unsigned .app (in `bundle/osx/`) AND a .dmg (in `bundle/macos/`,
-    // invoking `hdiutil` internally). The .dmg is the release artifact.
-    // `uninstall.sh` is copied into the .app's Contents/Resources/ by
-    // cargo-bundle itself via the `resources` metadata in keestart/Cargo.toml,
-    // so it is present in the .app BEFORE the .dmg is assembled.
+    // 1/3  cargo bundle — `--format osx` produces ONLY the unsigned .app (in
+    // `bundle/osx/`). The .dmg is created manually afterwards (in release.yml
+    // via `hdiutil`) so the .app is fully prepared (Xcode project + uninstall.sh
+    // copied in below) BEFORE the DMG is assembled.
     // No signing identity is needed here: Team-ID injection and code signing
     // happen at runtime in macos_cert.rs::sign_or_renew (first app launch).
     step += 1;
     eprintln!("[{step}/{total_steps}] Running cargo bundle...");
     {
         let status = Command::new("cargo")
-            .args(["bundle", "--release"])
+            .args(["bundle", "--release", "--format", "osx"])
             .current_dir(manifest_dir)
             .status()
             .map_err(|e| format!("cargo bundle: {e}"))?;
@@ -76,7 +74,7 @@ fn macos_post_build(manifest_dir: &Path) -> Result<(), String> {
         }
     }
 
-    // 2/2  Copy Xcode project into .app bundle (for runtime self-signing).
+    // 2/3  Copy Xcode project into .app bundle (for runtime self-signing).
     // In a Cargo workspace, the target directory lives at the workspace root,
     // not at the member crate's manifest dir — `cargo bundle` resolves the
     // workspace root internally, so we must too when locating the produced .app.
@@ -99,6 +97,35 @@ fn macos_post_build(manifest_dir: &Path) -> Result<(), String> {
         .join("Resources")
         .join("KeeStartSign");
     copy_dir_recursively(&src_xcode, &dst_xcode)?;
+
+    // 3/3  Copy uninstall.sh into the .app bundle so it travels with the app
+    // when the user drags it to /Applications (and is present before the DMG
+    // is assembled). The script locates the .app relative to itself, so it
+    // works unchanged from inside the bundle.
+    step += 1;
+    eprintln!("[{step}/{total_steps}] Copying uninstall.sh into .app...");
+    {
+        let src_uninstall = manifest_dir
+            .parent()
+            .unwrap()
+            .join("macos-support")
+            .join("uninstall.sh");
+        let dst_uninstall = app_dir
+            .join("Contents")
+            .join("Resources")
+            .join("uninstall.sh");
+        fs::copy(&src_uninstall, &dst_uninstall).map_err(|e| format!("copy uninstall.sh: {e}"))?;
+        // Mark executable (preserve the script's +x bit).
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::metadata(&dst_uninstall)
+            .map_err(|e| e.to_string())?
+            .permissions();
+        fs::set_permissions(
+            &dst_uninstall,
+            fs::Permissions::from_mode(perms.mode() | 0o111),
+        )
+        .map_err(|e| e.to_string())?;
+    }
 
     Ok(())
 }

@@ -1,11 +1,19 @@
 # Changelog
 
-## [0.8.7] — 2026-08-07
+## [0.8.8] — 2026-08-07
 
 ### Fixed
-- **macOS release build**: the DMG is produced by cargo-bundle at
-  `target/release/bundle/dmg/` (not `bundle/macos/`). The `release.yml` packaging step
-  now copies `KeeStart.dmg` from the correct path, fixing the macOS release build failure.
+- **macOS release build**: the DMG is now created **manually** via `hdiutil` in
+  `release.yml` (instead of by cargo-bundle). `cargo bundle` produces only the `.app`
+  (with `--format osx`), and `post_build.rs` copies the Xcode project **and**
+  `uninstall.sh` into `Contents/Resources/` before the DMG is assembled — so the DMG's
+  embedded `.app` is complete and functional for runtime self-signing. The DMG also
+  includes a `/Applications` symlink for the standard drag-and-drop install.
+
+## [0.8.7] — 2026-08-07
+
+### Changed
+- Version bump to 0.8.7 (no functional changes).
 
 ## [0.8.6] — 2026-08-07
 

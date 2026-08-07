@@ -40,9 +40,6 @@ winres = "0.1.12"
 name = "KeeStart"
 identifier = "org.keestart.keestart"
 icon = ["KeeStartLogo.icns", "KeeStartLogo.ico", "KeeStartLogo.png"]
-# Copy uninstall.sh into Contents/Resources/ during the bundle step, so it is
-# present in the .app BEFORE cargo-bundle assembles the .dmg. Paths are
-# resolved relative to this Cargo.toml (keestart/), so `../macos-support/...`
-# points at the workspace-root script.
-resources = ["../macos-support/uninstall.sh"]
-# Xcode project is copied into the .app by post_build.rs via ditto.
+# uninstall.sh and the Xcode project are copied into the .app by post_build.rs
+# (steps 2/3 and 3/3), so they are present before the DMG is assembled manually
+# in release.yml via hdiutil.
