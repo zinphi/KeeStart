@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.8.6] — 2026-08-07
+
+### Changed
+- Version bump to 0.8.6 (no functional changes).
+
 ## [0.8.5] — 2026-08-06
 
 ### Fixed
@@ -27,8 +32,9 @@
   `.dmg` (in `bundle/macos/`) alongside the `.app` (in `bundle/osx/`). The DMG contains
   `KeeStart.app` + the standard `/Applications` drag-and-drop symlink.
 - **`uninstall.sh` is now bundled inside the `.app`** at `Contents/Resources/` (copied by
-  `post_build.rs`), so it travels with the app when the user drags it to `/Applications`
-  and is always available for a clean uninstall.
+  cargo-bundle via the `resources` metadata in `keestart/Cargo.toml`, so it is present
+  before the `.dmg` is assembled), and travels with the app when the user drags it to
+  `/Applications` — always available for a clean uninstall.
 
 ## [0.8.4] — 2026-08-06
 
