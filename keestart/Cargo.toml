@@ -12,7 +12,7 @@ name = "keestart"
 path = "src/main.rs"
 
 [dependencies]
-eframe = "0.35.0"
+eframe = "0.36.1"
 egui = "0.35.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 keestart-core.workspace = true
