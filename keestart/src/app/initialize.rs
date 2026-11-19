@@ -16,7 +16,7 @@ use crate::app::common::*;
 /// Render the Initialize screen: guided first-run setup.
 ///
 /// On platforms with `two_step_init` (Windows Hello), shows two separate
-/// steps: [1] Create key, [2] Seal master secret — each triggers a Windows
+/// steps: `[1]` Create key, `[2]` Seal master secret — each triggers a Windows
 /// Hello auth prompt.
 ///
 /// On single-step platforms (macOS SEP, Linux TPM), one button handles
@@ -177,7 +177,7 @@ fn render_single_step_init(
                 egui::TextEdit::singleline(pin_buf)
                     .password(pw_flag)
                     .desired_width(100.0)
-                    .id(egui::Id::new("init_pin")),
+                    .id(egui::Id::unique("init_pin")),
             );
             ui.label("Confirm:");
             ui.add(

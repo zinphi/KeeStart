@@ -78,6 +78,8 @@ fn macos_post_build(manifest_dir: &Path) -> Result<(), String> {
     // In a Cargo workspace, the target directory lives at the workspace root,
     // not at the member crate's manifest dir — `cargo bundle` resolves the
     // workspace root internally, so we must too when locating the produced .app.
+    step += 1;
+    eprintln!("[{step}/{total_steps}] Copying Xcode project into .app...");
     let app_dir = find_workspace_root(manifest_dir)
         .join("target")
         .join("release")

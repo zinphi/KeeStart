@@ -12,18 +12,18 @@ name = "keestart"
 path = "src/main.rs"
 
 [dependencies]
-eframe = "0.35.0"
-egui = "0.35.0"
+eframe = "0.37.0"
+egui = "0.37.0"
 image = { version = "0.25", default-features = false, features = ["png"] }
 keestart-core.workspace = true
-rfd = "0.17.2"
+rfd = "0.18.0"
 secrecy = "0.10.3"
 uuid = "1.24.0"
 zeroize = "1.9.0"
 
 [build-dependencies]
-icns = "0.4"
-ico = "0.5"
+icns = "0.5"
+ico = "0.6"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target."cfg(all(unix, not(target_os = \"macos\")))".dependencies]

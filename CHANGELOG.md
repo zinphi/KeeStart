@@ -1,5 +1,79 @@
 # Changelog
 
+## [0.8.9] — 2026-11-19
+
+### Fixed
+- **Non-ASCII passwords (e.g. German umlauts) no longer fail at login.** KeePassXC 2.8.0
+  migrated to Qt 6, whose `QTextStream` decodes `--pw-stdin` as **UTF-8** (Qt 5 used the
+  locale/ANSI code page). KeeStart's Windows-only ANSI-code-page conversion is removed
+  (`keepassxc::to_ansi` deleted), so the password is always piped as verbatim UTF-8 bytes.
+  This also drops the silent `?` substitution that broke unencodable characters under Qt 5.
+  Regression test: `keepassxc::tests::spawn_writes_non_ascii_password_as_utf8_bytes`.
+  KeeStart now **requires KeePassXC >= 2.8.0** (documented in README + ARCHITECTURE).
+- **Linux/Wayland idle CPU** (~70 % of a core on an idle window): fixed upstream by
+  `eframe` 0.36.2 (egui #8398, closing #8326 — `ControlFlow::Poll` was never reset after
+  the last scheduled repaint). The documented `WINIT_UNIX_BACKEND=x11` mitigation is
+  obsolete; no KeeStart code change was needed.
+
+### Changed
+- Dependency updates: `eframe`/`egui` 0.35 → 0.37, `keepass` 0.13 → 0.17,
+  `sysinfo` 0.39 → 0.40, `rfd` 0.17 → 0.18, build-deps `icns` 0.4 → 0.5 and `ico` 0.5 → 0.6,
+  plus patch bumps (`uuid`, `zeroize`, `thiserror`, `security-framework-sys`, `fastrand`,
+  `aes-gcm`, `sha2`, `core-foundation`, `rpassword`, `hex`). `tss-esapi` stays on 7.7
+  (only a pre-release 8.0.0-alpha exists).
+  - `sysinfo` 0.40 made `System::new()`/`new_all()` fallible: process lookups now degrade
+    to "not running" / "not exited" instead of assuming construction succeeds.
+  - `sysinfo` 0.40 also changed `refresh_processes` to refresh `exe` with
+    `UpdateKind::OnlyIfNotSet`. On macOS a reused PID can keep the *previous* process's
+    executable path, which made a running KeePassXC invisible to the GUI's "currently open"
+    detection until it was restarted. `keepassxc::is_running` now refreshes executable paths
+    with `UpdateKind::Always`.
+  - macOS test helper: the copied `/bin/sleep` used by the process-detection tests is now
+    re-signed ad-hoc, because macOS asynchronously kills copies of platform binaries —
+    which made `is_running_detects_a_running_process_by_exe_path` flaky.
+  - `egui` 0.37: `Id::new` → `Id::unique` (identical hashing, no behavior change);
+    `eframe` 0.37's default `system_fonts` feature adds `fontique`/`skrifa`/`harfrust` so
+    system glyphs and colored emoji can be rendered.
+- Removed the now-unused `Win32_Globalization` feature from `keestart-core`'s `windows`
+  dependency, and the `aes-gcm`/`sha2` entries from its macOS dependency set (both are only
+  used by the Windows Hello backend). `cargo build` is now warning-free; removed the
+  unused `authors` workspace-package field that newer Cargo warns about.
+- `post_build.rs`: the macOS step counter now increments for the Xcode-project copy, so the
+  three steps report `[1/3]`, `[2/3]`, `[3/3]` (previously step 2 never printed a banner and
+  the numbering was off by one).
+- Documentation lints (`RUSTDOCFLAGS=-D warnings`) are clean again: no private intra-doc
+  link in `workdir`, no `<title>` HTML-tag error in `keepassxc`, no `[1]`/`[2]` intra-doc
+  link errors in `initialize`.
+- `#[derive(Debug, thiserror::Error)]` and other derive macros no longer show
+  editor errors ("proc macro server error … unsupported metadata version 11"): that was
+  rust-analyzer's bundled server being older than the pinned toolchain's `rustc`, not a
+  code problem. See the new "IDE setup" section in `CONTRIBUTING.md` (install the
+  `rust-analyzer` rustup component and point `rust-analyzer.server.path` at the rustup
+  shim). Also removed the one real rust-analyzer hint (redundant `else` in
+  `keepassxc::lock_with_timeout`) and silenced rust-analyzer's `inactive_code` weak
+  warning for this per-OS codebase in `.vscode/settings.json`.
+
+### Security
+- Removed the `RUSTSEC-2026-0194` / `-0195` (quick-xml DoS) ignores — fixed upstream:
+  `wayland-scanner` 0.31.11 now uses `quick-xml >= 0.41`, and `keepass` 0.17 uses 0.42.
+- `.cargo/audit.toml` / `SECURITY.md`: documented the remaining *unmaintained-crate*
+  warnings (`ttf-parser` via `sctk-adwaita` 0.10, `chrono` via `keepass`,
+  `zbus_names`/`zvariant` via the Linux D-Bus stack). None is a known vulnerability and
+  none is reachable on the login path.
+
+### Docs
+- `ARCHITECTURE.md`: autostart launches `--autostart` (not `--open`); `--open` is not a
+  separate GUI-less build; KeePassXC credential-forwarding PR #12166 retargeted to v2.9.0;
+  corrected inactivity-timeout description (numeric field, 0/30–900 s); **Set active** and
+  **Restart** are separate buttons; removed the non-existent `is_persistent()` claims
+  (macOS has no session-only SEP mode — unsigned builds are refused); Wayland section
+  rewritten as fixed-upstream; noted that `handover::open_active_entry` is currently
+  test-only (the login flow lives in `main.rs`).
+- `.github/copilot-instructions.md` / `CONTRIBUTING.md`: corrected the login dataflow,
+  documented all four CLI modes, added the "password always UTF-8 / KeePassXC >= 2.8.0"
+  rule, removed the dead `CodingStyleChecklist.md` references.
+- `README.md`: KeePassXC 2.8.0+ requirement plus a login troubleshooting entry.
+
 ## [0.8.8] — 2026-08-07
 
 ### Fixed

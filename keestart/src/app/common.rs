@@ -79,7 +79,7 @@ pub fn display_path(path: &Path) -> String {
 
 /// Return the path to our own executable for autostart registration.
 ///
-/// This is the binary that will be launched by the OS at login (with `--open`).
+/// This is the binary that will be launched by the OS at login (with `--autostart`).
 pub fn keestart_open_exe_path() -> Option<std::path::PathBuf> {
     std::env::current_exe().ok()
 }

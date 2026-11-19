@@ -874,10 +874,10 @@ pub fn find_app_bundle() -> Option<PathBuf> {
     None
 }
 
-/// If the current process is running from a bare (unsigned or session-only)
-/// binary but a signed `.app` bundle with the required provisioning profile
-/// exists in the same directory, automatically exec the `.app` bundle's
-/// binary instead so the user always gets persistent SEP key storage without
+/// If the current process is running from a bare (unsigned) binary but a
+/// signed `.app` bundle with the required provisioning profile exists in the
+/// same directory, automatically exec the `.app` bundle's binary instead so
+/// the user always gets a persistent, entitlement-backed SEP key without
 /// manual .app launching.
 ///
 /// The check avoids re-execing if we're already inside `Contents/MacOS`,
@@ -924,5 +924,6 @@ pub fn reroute_to_signed_app_if_available() {
         eprintln!("keestart: could not exec KeeStart.app: {err}");
         std::process::exit(1);
     }
-    // No signed app bundle found — proceed with the current binary (session-only).
+    // No signed app bundle found — stay on the current binary, which will fail
+    // the SEP capability probe and show the Refused screen.
 }

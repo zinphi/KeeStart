@@ -68,9 +68,13 @@ Steps 1-2 are required on all platforms. Step 3 is **required on macOS** (create
 
 ### Platform-Specific Requirements
 
-**Linux:** TPM 2.0, KeePassXC, Rust toolchain, libtss2-dev
-**macOS:** Secure Enclave (all modern Macs), KeePassXC, Xcode (for signing)
-**Windows:** Windows Hello (enrolled PIN/biometric), KeePassXC, Rust toolchain, Visual Studio Build Tools
+**Linux:** TPM 2.0, KeePassXC **2.8.0+**, Rust toolchain, libtss2-dev
+**macOS:** Secure Enclave (all modern Macs), KeePassXC **2.8.0+**, Xcode (for signing)
+**Windows:** Windows Hello (enrolled PIN/biometric), KeePassXC **2.8.0+**, Rust toolchain, Visual Studio Build Tools
+
+KeePassXC 2.8.0 or newer is required: it is the first Qt6 release, and Qt6 decodes the
+`--pw-stdin` password as UTF-8. Older (Qt5) versions decode it with the locale/ANSI code
+page, which corrupts passwords containing non-ASCII characters such as German umlauts.
 
 After installation or artifact download, run `keestart` from your terminal (or `keestart.exe` on Windows) and follow the GUI to add your first database.
 
@@ -123,7 +127,8 @@ If you move the binary/app to a new location, KeeStart **self-heals its autostar
 
 **Touch ID not responding**
 - Verify Touch ID is enrolled: System Settings → Touch ID & Password
-- Ensure you're running from a signed `.app` bundle (bare binary = session-only SEP key)
+- Ensure you're running from a signed `.app` bundle — a bare binary cannot acquire the
+  Secure Enclave entitlement and shows the "Refused" screen (no session-only key exists)
 - If the app was moved or the certificate expired (7-day private-team certs), the app re-signs itself automatically on next launch — you may see a "Signature validity" indicator in the GUI with a manual "Renew" button
 
 ### Windows
@@ -135,6 +140,12 @@ If you move the binary/app to a new location, KeeStart **self-heals its autostar
 **KeePassXC not detected**
 - Install from [keepassxc.org](https://keepassxc.org)
 - Use the "Re-detect" button in the KeeStart GUI to scan PATH and known locations
+
+**Database does not open at login (KeePassXC is running but locked)**
+- KeePassXC must be **2.8.0 or newer** — older versions decode the password from stdin with
+  the system code page, so non-ASCII passwords (e.g. `äöüß`) never match
+- Check `login.log` in the KeeStart working directory (`%LOCALAPPDATA%\KeeStart`) for a
+  redacted step-by-step log of the login run
 
 **Build fails with "link.exe not found"**
 - Install Visual Studio Build Tools → select "Desktop development with C++"

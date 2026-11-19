@@ -54,7 +54,7 @@ impl Workdir {
     /// The `KEESTART_HOME` override is intentionally NOT honored here: it is
     /// a test-only mechanism, and honoring an environment variable in the
     /// production path would let a local process redirect where the private
-    /// store is read/written. Tests use [`Self::resolve_with_override`] directly.
+    /// store is read/written. Tests use `Self::resolve_with_override` directly.
     ///
     /// # Errors
     /// Returns [`WorkdirError::Unresolvable`] if no data directory can be

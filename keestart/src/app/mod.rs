@@ -432,7 +432,7 @@ impl eframe::App for App {
                 protector_ref.auth_prompt_kind() == keestart_core::protector::AuthPromptKind::Pin;
             match &self.screen {
                 Screen::Locked { .. } if is_pin => {
-                    ui.memory_mut(|mem| mem.request_focus(egui::Id::new("locked_pin")));
+                    ui.memory_mut(|mem| mem.request_focus(egui::Id::unique("locked_pin")));
                 }
                 // Windows Hello / macOS (OS-provided prompt): focus the
                 // Authenticate button so the user can press Enter to unlock.
@@ -448,7 +448,7 @@ impl eframe::App for App {
                 // ("Focused ID is not in the node list"). Only request focus
                 // when the field will actually be rendered.
                 Screen::Initialize if is_pin => {
-                    ui.memory_mut(|mem| mem.request_focus(egui::Id::new("init_pin")));
+                    ui.memory_mut(|mem| mem.request_focus(egui::Id::unique("init_pin")));
                 }
                 Screen::Initialize => {}
                 _ => {}
@@ -528,7 +528,7 @@ impl eframe::App for App {
                                 let pin_edit = egui::TextEdit::singleline(&mut self.pin_buf)
                                     .password(pw_flag)
                                     .desired_width(80.0)
-                                    .id(egui::Id::new("locked_pin"));
+                                    .id(egui::Id::unique("locked_pin"));
                                 let pin_resp = ui.add(pin_edit);
                                 if pin_resp.lost_focus() && enter_pressed {
                                     pin_resp.request_focus();

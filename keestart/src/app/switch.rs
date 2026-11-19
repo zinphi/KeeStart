@@ -40,7 +40,6 @@ pub enum SwitchPhase {
 }
 
 /// The target entry for a pending switch (what to spawn after closing).
-/// The target entry for a pending switch (what to spawn after closing).
 ///
 /// Stored when KeePassXC is currently running and the user wants to switch
 /// to a different database. `tick_switch()` consumes this once the old

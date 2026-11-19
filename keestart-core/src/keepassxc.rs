@@ -185,18 +185,16 @@ pub fn spawn(
         .take()
         .expect("stdin is Some because Stdio::piped() was set");
 
-    // Write the password as a single line to the child's stdin.
-    // On Windows, convert to the system ANSI codepage first.
-    #[cfg(windows)]
-    {
-        let ansi_pw = to_ansi(password.expose_secret());
-        stdin.write_all(&ansi_pw)?;
-        stdin.write_all(b"\n")?;
-    }
-    #[cfg(not(windows))]
-    {
-        writeln!(stdin, "{}", password.expose_secret())?;
-    }
+    // Write the password as a single UTF-8 line to the child's stdin.
+    //
+    // KeePassXC decodes `--pw-stdin` with a Qt `QTextStream`: Qt5 (KeePassXC
+    // <= 2.7.x) defaulted to the *locale* codec (the ANSI code page on
+    // Windows), Qt6 (KeePassXC >= 2.8.0) defaults to UTF-8. KeeStart requires
+    // >= 2.8.0 and therefore always writes UTF-8 — converting to the ANSI code
+    // page (as KeeStart did for the Qt5 era) corrupts non-ASCII passwords
+    // (e.g. German umlauts) and silently substitutes unencodable characters.
+    stdin.write_all(password.expose_secret().as_bytes())?;
+    stdin.write_all(b"\n")?;
 
     // Close stdin so KeePassXC knows there's no more input.
     drop(stdin);
@@ -249,11 +247,10 @@ pub fn lock_with_timeout(keepassxc_path: &Path, timeout: Duration) -> Result<(),
             Ok(Some(status)) => {
                 if status.success() {
                     return Ok(());
-                } else {
-                    return Err(KeepassxcError::Backend(format!(
-                        "--lock exited with {status}"
-                    )));
                 }
+                return Err(KeepassxcError::Backend(format!(
+                    "--lock exited with {status}"
+                )));
             }
             Ok(None) => {
                 // Still running; check timeout.
@@ -280,13 +277,16 @@ pub use sysinfo::Pid;
 /// allocations) on every call. Only the process table is ever refreshed.
 /// Uncontended in practice — both the GUI and `keestart --open` are
 /// single-threaded with respect to this call — so a plain `Mutex` suffices.
-static SYSTEM: OnceLock<Mutex<sysinfo::System>> = OnceLock::new();
+/// `None` until construction succeeds: `sysinfo` 0.40 made `System::new()`
+/// fallible, so construction is retried on the next call instead of caching
+/// a permanent failure.
+static SYSTEM: OnceLock<Mutex<Option<sysinfo::System>>> = OnceLock::new();
 
 /// Detect whether `keepassxc` (at the given validated absolute path) is
 /// currently running for the current user, returning its PID if so.
 ///
 /// Used by the GUI's switch-active-DB flow and by its passive "currently
-/// open: <title>" status indicator (see ARCHITECTURE.md). Never used by
+/// open: `<title>`" status indicator (see ARCHITECTURE.md). Never used by
 /// `keestart --open`, which never needs to discover or touch other processes.
 ///
 /// On Linux, matches by process name (`keepassxc`) first because reading
@@ -300,12 +300,30 @@ pub fn is_running(keepassxc_path: &Path) -> Option<Pid> {
     // never read) and the per-call allocation/drop of every `Process`
     // (per-PID stat/args churn that dominated profiling of the idle Main
     // screen under the old once-a-second `new_all()` + full re-scan).
-    let mut system = SYSTEM
-        .get_or_init(|| Mutex::new(sysinfo::System::new()))
+    let mut guard = SYSTEM
+        .get_or_init(|| Mutex::new(None))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    // `System::new()` is fallible since sysinfo 0.40; retry until it succeeds.
+    if guard.is_none() {
+        *guard = sysinfo::System::new().ok();
+    }
+    let Some(system) = guard.as_mut() else {
+        // The platform's process table cannot be read at all — report
+        // "not running" rather than blocking the caller.
+        return None;
+    };
     // `true` removes PIDs that have exited, so a quit keepassxc is detected.
-    system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    // Always re-read each process's executable path. sysinfo 0.40 refreshes
+    // `exe` with `UpdateKind::OnlyIfNotSet` by default, and on macOS a PID
+    // reused by a new process can keep the previous process's stale path (the
+    // new process's first BSD-info lookup transiently fails right after spawn),
+    // which would make a running KeePassXC invisible until it restarts.
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::Always),
+    );
 
     system
         .processes()
@@ -355,7 +373,11 @@ pub fn is_running(keepassxc_path: &Path) -> Option<Pid> {
 /// is not a live process and must not be treated as "still running".
 #[must_use]
 pub fn is_running_by_pid(pid: Pid) -> bool {
-    let mut system = sysinfo::System::new();
+    // Fallible since sysinfo 0.40: with no process table we cannot observe the
+    // PID, so report "not running" (fail closed — callers treat this as exit).
+    let Ok(mut system) = sysinfo::System::new() else {
+        return false;
+    };
     system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
     system.process(pid).is_some_and(|p| {
         use sysinfo::ProcessStatus;
@@ -425,7 +447,11 @@ pub fn graceful_terminate(pid: Pid, timeout: std::time::Duration) -> bool {
 
     // Poll for process exit until the deadline.
     let deadline = std::time::Instant::now() + timeout;
-    let mut system = sysinfo::System::new_all();
+    // `new_all()` is fallible since sysinfo 0.40; without a process table we
+    // cannot observe the exit, so reports "not exited" (fail closed).
+    let Ok(mut system) = sysinfo::System::new_all() else {
+        return false;
+    };
     loop {
         system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
         let status_ok = system.process(pid).is_some_and(|p| {
@@ -452,7 +478,11 @@ pub fn request_close(pid: Pid) {
 /// Per-OS graceful close implementation (Unix: SIGTERM).
 #[cfg(unix)]
 fn request_graceful_close(pid: Pid) {
-    let mut system = sysinfo::System::new_all();
+    // `new_all()` is fallible since sysinfo 0.40; with no process table there
+    // is nothing to signal (the signal is best-effort by contract).
+    let Ok(mut system) = sysinfo::System::new_all() else {
+        return;
+    };
     system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
     if let Some(process) = system.process(pid) {
         // SIGTERM is caught by KeePassXC's own signal handler which
@@ -506,24 +536,6 @@ fn request_graceful_close(pid: Pid) {
     // as `lparam`, and `state` outlives this call (it's a local that isn't
     // dropped until after `EnumWindows` returns).
     let _ = unsafe { EnumWindows(Some(enum_proc), LPARAM(std::ptr::addr_of!(state) as isize)) };
-}
-
-/// Convert a UTF-8 string to the system ANSI codepage (Windows only).
-///
-/// KeePassXC's CLI expects passwords on stdin in the system's ANSI
-/// encoding, not UTF-8. This is needed only on Windows.
-#[cfg(windows)]
-#[allow(unsafe_code)]
-fn to_ansi(s: &str) -> Vec<u8> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::Globalization::{WideCharToMultiByte, CP_ACP};
-
-    // Convert the string to wide characters first.
-    let wide: Vec<u16> = std::ffi::OsStr::new(s).encode_wide().collect();
-    // Buffer large enough for CP_ACP (max 2 bytes per wide char).
-    let mut buf = vec![0u8; wide.len() * 2];
-    let len = unsafe { WideCharToMultiByte(CP_ACP, 0, &wide, Some(&mut buf), None, None) };
-    buf[..len as usize].to_vec()
 }
 
 #[cfg(test)]
@@ -644,6 +656,38 @@ mod tests {
         assert!(!argv_line.contains("hunter2"));
     }
 
+    /// Regression test for the KeePassXC 2.8.0 (Qt6) stdin encoding change:
+    /// `--pw-stdin` is decoded as UTF-8, so KeeStart must pipe the password's
+    /// UTF-8 bytes verbatim. The earlier Windows-only ANSI-code-page
+    /// conversion mangled non-ASCII passwords (e.g. German umlauts).
+    #[cfg(unix)]
+    #[test]
+    fn spawn_writes_non_ascii_password_as_utf8_bytes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let capture = tmp.path().join("stdin.bin");
+        // A script that byte-copies everything it receives on stdin to a file.
+        let script = tmp.path().join("capture_stdin.sh");
+        fs::write(
+            &script,
+            format!("#!/bin/sh\ncat > \"{}\"\n", capture.display()),
+        )
+        .expect("write stdin capture script");
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let main_db = tmp.path().join("main.kdbx");
+        let password = SecretString::from("Grüße-äöü-ß-€".to_string());
+        let mut child = spawn(&script, &main_db, None, &password).expect("spawn");
+        child.wait().expect("wait");
+
+        let written = fs::read(&capture).expect("read captured stdin");
+        let expected = "Grüße-äöü-ß-€\n".as_bytes();
+        assert_eq!(
+            written, expected,
+            "password must reach keepassxc as verbatim UTF-8 bytes"
+        );
+    }
+
     #[test]
     fn spawn_without_keyfile_omits_the_flag() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -734,6 +778,22 @@ mod tests {
                 perms.set_mode(0o755);
                 std::fs::set_permissions(&dest, perms).expect("chmod +x");
             }
+        }
+        // macOS asynchronously kills *copies* of platform binaries such as
+        // /bin/sleep (the platform-identifier check is enforced shortly after
+        // exec), so the child could vanish before the poll loop below observed
+        // it. Re-signing the copy ad-hoc turns it into an ordinary binary that
+        // keeps running.
+        #[cfg(target_os = "macos")]
+        {
+            let status = Command::new("codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&dest)
+                .status();
+            assert!(
+                status.is_ok_and(|s| s.success()),
+                "codesign --force --sign - failed on the test binary copy"
+            );
         }
         // Retry on ETXTBUSY — the kernel may not have released the copied
         // inode for exec yet (this is a transient race, not a permanent error).

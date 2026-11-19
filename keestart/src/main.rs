@@ -1,6 +1,6 @@
 //! `keestart`: the combined GUI/management application AND login launcher.
 //!
-//! Single binary with three modes:
+//! Single binary with four modes:
 //! - **Normal mode** (no args): egui/eframe GUI. The only mode that writes
 //!   the working directory (see ARCHITECTURE.md's Architecture section). Manages
 //!   main-DB entries, the active entry, autostart, and reset.
@@ -10,7 +10,9 @@
 //!   prompt is never missed among other login windows.
 //! - **`--open` mode**: non-interactive CLI login launcher (for manual/scripted
 //!   use). Unwraps the sealed secret, opens the private store, resolves the
-//!   active entry, spawns ONE `keepassxc` process, then exits.
+//!   active entry, spawns ONE `keepassxc` process, then exits. No window.
+//! - **`--uninstall` mode**: full hardware + data reset, invoked by the
+//!   per-platform uninstall scripts before they remove the binary.
 
 #![forbid(unsafe_code)]
 // Windows GUI subsystem: don't open a console window when launched from the
@@ -37,8 +39,9 @@ mod macos_cert;
 
 /// Application entry point.
 ///
-/// Dispatches between three modes based on CLI arguments:
+/// Dispatches between four modes based on CLI arguments:
 /// - `--open` flag → `run_login_open()` (non-interactive CLI login launcher)
+/// - `--uninstall` flag → `run_uninstall()` (hardware + data reset)
 /// - `--autostart` flag → full GUI, exits after unlock → spawn KeePassXC (all platforms)
 /// - No flag → `eframe::run_native()` (GUI, normal management mode)
 fn main() -> eframe::Result<()> {

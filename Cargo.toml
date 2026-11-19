@@ -6,10 +6,9 @@ members = ["keestart-core", "keestart"]
 keestart-core = { path = "keestart-core" }
 
 [workspace.package]
-version = "0.8.8"
+version = "0.8.9"
 edition = "2021"
 license = "MIT"
-authors = ["KeeStart contributors"]
 repository = "https://github.com/zinphi/KeeStart"
 publish = false
 

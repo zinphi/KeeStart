@@ -10,10 +10,10 @@ publish.workspace = true
 [dependencies]
 directories = "6.0.0"
 getrandom = { version = "0.4.3", features = ["std"] }
-keepass = { version = "0.13.20", features = ["save_kdbx4"] }
+keepass = { version = "0.17.0", features = ["save_kdbx4"] }
 rust-argon2 = "3.0.0"
 secrecy = "0.10.3"
-sysinfo = "0.39.6"
+sysinfo = "0.40.4"
 thiserror = "2.0.19"
 uuid = "1.24.0"
 zeroize = { version = "1.9.0", features = ["derive"] }
@@ -27,12 +27,10 @@ zeroize = { version = "1.9.0", features = ["derive"] }
 tempfile = "3.27.0"
 
 [target."cfg(target_os = \"macos\")".dependencies]
-aes-gcm = "0.11.0"
 core-foundation = "0.10.0"
 fastrand = "2.3.0"
 security-framework = { version = "3.3.4", features = ["OSX_10_15"] }
 security-framework-sys = "2.14.0"
-sha2 = "0.11.0"
 
 [target."cfg(windows)".dependencies]
 aes-gcm = "0.11.0"
@@ -44,6 +42,5 @@ windows = { version = "0.62.2", features = [
     "Foundation",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Foundation",
-    "Win32_Globalization",
 ] }
 winreg = "0.56.0"

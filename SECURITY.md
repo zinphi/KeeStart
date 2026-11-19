@@ -42,16 +42,23 @@ KeeStart protects the **master secret** that encrypts the private credential sto
 ## Dependency tooling note (accepted advisories)
 
 The following `cargo audit` advisories are intentionally ignored in `.cargo/audit.toml`
-with a documented rationale. They are **build-time-only or maintenance** issues that are
-**not reachable at KeeStart's runtime** — KeeStart takes no XML input and these crates
-come only from the Linux GUI stack:
+with a documented rationale. They are **unmaintained-crate warnings, not known
+vulnerabilities**, and each is either unreachable at KeeStart's runtime or comes from a
+dependency we cannot replace:
 
-- `RUSTSEC-2026-0194` / `RUSTSEC-2026-0195` (`quick-xml`) — reachable only via
-  `wayland-scanner` (build-time proc-macro) parsing static, vendored Wayland protocol XML.
-  Fixed in `quick-xml >= 0.41.0`, but `wayland-scanner` 0.31.x still pins 0.39.
 - `RUSTSEC-2026-0192` (`ttf-parser`) — unmaintained but zero-unsafe, no known
-  vulnerability; used only for Wayland client-side window decorations.
+  vulnerability; used only for Wayland client-side window decorations via
+  `sctk-adwaita` 0.10 (still pinned by `egui-winit` 0.37).
+- `RUSTSEC-2026-0543` (`chrono`) — unmaintained; pulled in by the `keepass` crate for KDBX
+  date/time fields.
+- `RUSTSEC-2026-0370` / `-0371` / `-0372` (`zvariant`, `zbus_names`, `zvariant_derive`) —
+  unmaintained; reachable only through the Linux GUI's D-Bus stack (file dialogs /
+  accessibility), never on the login path.
 
-**Tracking:** once `wayland-scanner` (via `winit`/`smithay-client-toolkit`) or `zbus_xml`
-adopt `quick-xml >= 0.41.0`, run `cargo update` and remove these ignores — they should
-then be stale and fail the audit.
+**Resolved and removed:** `RUSTSEC-2026-0194` / `-0195` (quick-xml DoS) no longer apply —
+`wayland-scanner` 0.31.11 now depends on `quick-xml >= 0.41`, and the `keepass` crate moved
+to `quick-xml 0.42`.
+
+**Tracking:** once `egui` adopts `sctk-adwaita >= 0.12` (which drops `ttf-parser`), run
+`cargo update` and remove that ignore; likewise re-check the others on each dependency
+refresh — a stale ignore should be deleted rather than kept around.

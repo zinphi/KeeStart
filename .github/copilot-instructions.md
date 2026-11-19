@@ -13,10 +13,17 @@ changes and keep it in sync.
   - `keestart-core` (lib) — kdbx, protector, pwgen, secret, workdir, keepassxc, autostart,
     handover.
   - `keestart` (bin) — the combined GUI/management app AND login launcher (egui/eframe).
-    Runs in two modes:
+    Runs in four modes:
     * **Normal mode** (no args): the GUI/management app. The only mode that writes the store.
-    * **`--open` mode**: the login launcher. GUI-less, minimal deps. Runs once at login
-      and exits. This is the security-critical, frequently-run path.
+    * **`--autostart` mode**: the login launcher used by every platform's autostart entry.
+      Full GUI — the window stays on top so the unlock prompt is never missed — spawns ONE
+      `keepassxc` on successful unlock, then exits. This is the security-critical,
+      frequently-run path.
+    * **`--open` mode**: the same one-shot login flow as a non-interactive CLI variant (no
+      window; manual/scripted use only). It shares the single binary, so egui is linked but
+      never initialized on this path.
+    * **`--uninstall` mode**: hardware + data reset invoked by the per-platform uninstall
+      scripts before the binary is removed.
 - **All three Protector backends are fully implemented**: Windows Hello (`windows_hello`),
   macOS Secure Enclave (`mac_secure_enclave`), Linux TPM2+PIN (`tpm_pin`).
   - Linux TPM: uses persistent handles (`0x810A_0001` OEM range) with authPolicy markers
@@ -28,16 +35,16 @@ changes and keep it in sync.
   - `ReturnScreen` enum (`Initialize | Locked | Unlocked`) controls Slot Manager back navigation.
 
 ## Core dataflow (must stay linear & one-directional)
-`autostart → keestart --open (no other args) → load working dir (sealed blob + store.kdbx) →
+`autostart → keestart --autostart (no other args) → load working dir (sealed blob + store.kdbx) →
 [Protector auth prompt] → unwrap secret → open store.kdbx in-process (keepass) → read the
 trusted keepassxc path + the active-entry UUID from the settings record →
 resolve that entry's main-DB/keyfile paths → spawn ONE
 <keepassxc-abs> --pw-stdin [--keyfile <kf>] <maindb> and pipe its password → zeroize → exit`
 
-Only ONE main DB is ever opened by `keestart --open` — there is no cascade, no loop, no
+Only ONE main DB is ever opened by the login path — there is no cascade, no loop, no
 multi-invocation. Switching which DB is active is a separate, GUI-only, attended flow (see
 ARCHITECTURE.md's "Switch active DB flow") that locks + gracefully terminates any running
-`keepassxc` before relaunching with the newly active entry; `keestart --open` never does this.
+`keepassxc` before relaunching with the newly active entry; the login path never does this.
 
 No sockets, no network, no telemetry, no plugin/dynamic loading beyond the one `keepassxc`
 child process spawn.
@@ -59,9 +66,9 @@ Autostart status is queried live from the OS, not
 stored. In the GUI it is session-cached (refreshed only when the app itself registers/
 deregisters autostart — the OS state can only change through the app's own actions).
 The user never chooses the store's path. Only `keestart` (GUI) writes the working
-dir; `keestart --open` only reads it. Perms: dir 0700, files 0600 (Unix) / restrictive
-per-user ACL (Windows, but confirm default `%LOCALAPPDATA%` perms aren't already sufficient
-before adding custom ACL code).
+dir; the login path (`--autostart` / `--open`) only reads it. Perms: dir 0700, files 0600
+(Unix) / restrictive per-user ACL (Windows, but confirm default `%LOCALAPPDATA%` perms
+aren't already sufficient before adding custom ACL code).
 
 ## Entry & launch model
 - Store entries hold ABSOLUTE main-DB and keyfile paths and support all shapes:
@@ -73,8 +80,9 @@ before adding custom ACL code).
   spawn with `--pw-stdin`/optional `--keyfile`). This module also owns `--lock` invocation
   and the per-OS graceful-terminate primitive (SIGTERM on Unix — confirmed caught by
   KeePassXC's own signal handler; `WM_CLOSE` on Windows), used only by the GUI's switch
-  flow — in the current single-binary design, the `--open` mode simply never calls those
-  code paths (they are regular functions in `app.rs`, not behind Cargo features).
+  flow — in the current single-binary design, neither login mode (`--autostart` /
+  `--open`) ever calls those code paths (they are regular functions in `app.rs`, not behind
+  Cargo features).
 - KeePassXC's single-instance IPC only forwards file names to an already-running instance,
   never credentials (confirmed in KeePassXC's own source) — this is *why* switching the
   active DB requires terminating the running process first rather than trying to "add" a
@@ -83,7 +91,8 @@ before adding custom ACL code).
 - The switch flow fails closed on a slow/unresponsive `keepassxc` (bounded timeout, then a
   clear error) — it must NEVER escalate to a forceful kill as a fallback. This is
   deliberate: fewer code paths, no data-loss risk from a forced kill.
-- `keestart --open` fails quietly at login but LOGs (redacted); the GUI shows last-run status.
+- The login path (`--autostart` / `--open`) fails quietly at login but LOGs (redacted); the
+  GUI shows last-run status.
 - `store.kdbx` KDF cost can be LOW (the master secret is full-entropy), keeping login fast.
 
 ## Security rules (non-negotiable)
@@ -99,14 +108,19 @@ before adding custom ACL code).
   store's settings record (tamper-evident), not a plaintext config. Never rely on `PATH`.
   If that path goes stale later, offer an explicit re-detect GUI action rather than failing
   silently at login.
-- `keestart --open` only **reads** the working dir (sealed blob + `store.kdbx`); both are
+- The login path only **reads** the working dir (sealed blob + `store.kdbx`); both are
   tamper-evident. Still validate entry-provided paths and fail closed.
+- The password is piped to `keepassxc` as verbatim **UTF-8** bytes. KeePassXC >= 2.8.0
+  (Qt6) decodes `--pw-stdin` as UTF-8; never reintroduce a locale/ANSI-code-page
+  conversion (it corrupts non-ASCII passwords such as German umlauts). KeePassXC 2.7.x is
+  not supported.
 - Verify the user-supplied main-DB credentials actually open the main DB before storing.
-- macOS: if the process is running from a bare (unsigned/session-only) binary but a signed
-  `.app` bundle exists in the same directory, `main.rs`'s `reroute_to_signed_app_if_available`
-  automatically execs the `.app` binary instead so the user always gets persistent SEP key
-  storage. For `--open` mode (login), the autostart LaunchAgent is set to point directly at
-  the `.app` bundle binary by `setup.sh`/`post_build.rs`.
+- macOS: if the process is running from a bare (unsigned) binary but a signed `.app` bundle
+  exists in the same directory, `main.rs`'s `reroute_to_signed_app_if_available`
+  automatically execs the `.app` binary instead so the user always gets a persistent SEP
+  key (an unsigned process has no SEP access and shows `Refused`; no session-only mode).
+  For the login path, the autostart entry (LaunchAgent / Run key / `.desktop`) is
+  set to point directly at the `.app` bundle binary by `setup.sh`/`post_build.rs`.
 - Accept the documented residual risk that the Protector key id is not app-bound (any
   process running as the same OS user could request the same auth prompt) — do not attempt
   a bespoke per-OS mitigation for this; state it in the GUI's threat-model notice instead.
@@ -186,7 +200,6 @@ When making changes, follow this order to keep all documentation consistent:
 3. **`README.md`** — update if user-facing behavior, setup steps, or troubleshooting changed
 4. **`CONTRIBUTING.md`** — update if build pipeline or project structure changed
 5. **`CHANGELOG.md`** — add entry summarizing the change
-6. **`CodingStyleChecklist.md`** — update if new entities were added or modified
 
 **`:warning: CRITICAL: The Architecture Document (ARCHITECTURE.md) is the SINGLE SOURCE OF TRUTH. Any change that contradicts it WILL be rejected. Update it FIRST, then implement, then test.`**
 

@@ -37,7 +37,7 @@ Desktop integration (icons, .desktop files, GTK cache) belongs in `install.sh` (
 
 ## Coding Standards
 
-See [CodingStyleChecklist.md](CodingStyleChecklist.md) for the complete documentation requirements. Summary:
+See [.github/copilot-instructions.md](.github/copilot-instructions.md) (Rust coding style section) for the complete documentation requirements. Summary:
 
 - Every public entity needs a `///` docstring and `//` inline comments
 - `cargo fmt` (default config)
@@ -48,6 +48,40 @@ See [CodingStyleChecklist.md](CodingStyleChecklist.md) for the complete document
 ## AI Development Rules
 
 See [.github/copilot-instructions.md](.github/copilot-instructions.md) for the authoritative instructions that guide AI-assisted development.
+
+## IDE setup (VS Code / rust-analyzer)
+
+The workspace pins `channel = "stable"` in `rust-toolchain.toml`. The VS Code
+rust-analyzer extension runs its **own bundled server** by default, which can be older
+than the pinned toolchain. When that happens, proc-macro expansion fails with:
+
+```
+proc macro server error: Cannot create expander for .../libthiserror_impl-....dylib:
+unsupported metadata version 11
+```
+
+(`#[derive(Debug, thiserror::Error)]` and every other derive macro then shows an error.)
+The fix is to use the rust-analyzer build that ships with the toolchain itself, so the
+proc-macro ABI matches the `rustc` that built the macros:
+
+```bash
+rustup component add rust-analyzer   # adds it to the pinned toolchain
+rust-analyzer --version              # e.g. "rust-analyzer 1.100.0 (<rustc commit>)"
+```
+
+Then point VS Code at the rustup shim (user or workspace settings), and reload the window:
+
+```jsonc
+"rust-analyzer.server.path": "~/.cargo/bin/rust-analyzer"
+```
+
+The shim resolves through `rustup`, so it follows `rust-toolchain.toml` and stays in sync
+with the toolchain after updates — unlike a hard-coded toolchain path.
+
+This repository is inherently per-OS (`#[cfg(windows)]` / `#[cfg(target_os = "macos")]` /
+`#[cfg(all(unix, …))]`), so rust-analyzer's `inactive_code` weak warning ("code is inactive
+due to `#[cfg]` directives") fires for every other platform's blocks by design. It is
+disabled in `.vscode/settings.json`; the inactive blocks are still greyed out visually.
 
 ## Security
 
@@ -72,4 +106,3 @@ When making changes, follow this order to keep all documentation consistent:
 3. **`README.md`** — update if user-facing behavior, setup steps, or troubleshooting changed
 4. **`CONTRIBUTING.md`** — update if build pipeline or project structure changed
 5. **`CHANGELOG.md`** — add entry summarizing the change
-6. **`CodingStyleChecklist.md`** — update if new entities were added or modified

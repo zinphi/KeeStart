@@ -4,6 +4,13 @@
     "rust-analyzer.cargo.allTargets": true,
     "rust-analyzer.imports.granularity.group": "module",
     "rust-analyzer.completion.callable.snippets": "fill_arguments",
+    // This is a per-OS codebase: every `#[cfg(windows)]` / `#[cfg(target_os = "macos")]` /
+    // `#[cfg(all(unix, …))]` block is "inactive code" on the other platforms by design.
+    // rust-analyzer's `inactive_code` weak warning is pure noise here (cargo/clippy are clean
+    // for every target we build); the blocks are still greyed out visually.
+    "rust-analyzer.diagnostics.disabled": [
+        "inactive_code"
+    ],
     // Editor
     "editor.formatOnSave": true,
     "editor.rulers": [
